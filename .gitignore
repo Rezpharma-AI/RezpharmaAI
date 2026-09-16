@@ -1,29 +1,35 @@
+# Virtual environments
 rezpharma_env/
+venv/
+.venv/
+
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Jupyter / IDE / tools
 .ipynb_checkpoints/
+.virtual_documents/
+.vscode/
+.qwen/
+
+# Data (keep structure, ignore contents)
 data/raw/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+
+# Databases & archives (too big for Git — live in Releases/volume)
 *.db
+*.sqlite
+database/*.db
+database/*.zip
+
+# Secrets & coverage
 .env
+*.env
 htmlcov/
 .coverage
-database/*.db 
-__pycache__/ 
-.env 
-database/*.db 
-database/*.zip 
-rezpharma_env/ 
-venv/ 
-__pycache__/ 
-.env 
-.env 
-.env 
-*.env 
-.env 
-*.env 
-
-.qwen/
 gha-creds-*.json
