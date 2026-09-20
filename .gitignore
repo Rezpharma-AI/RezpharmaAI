@@ -6,30 +6,28 @@ venv/
 # Python
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
-.pytest_cache/
+dist/
 
-# Jupyter / IDE / tools
-.ipynb_checkpoints/
-.virtual_documents/
-.vscode/
-.qwen/
-
-# Data (keep structure, ignore contents)
-data/raw/*
-!data/raw/.gitkeep
-data/processed/*
-!data/processed/.gitkeep
-
-# Databases & archives (too big for Git — live in Releases/volume)
+# NEVER push databases to GitHub
 *.db
 *.sqlite
+*.sqlite3
 database/*.db
-database/*.zip
+data/*.db
 
-# Secrets & coverage
+# Large binaries
+*.whl
+*.zip
+
+# Secrets
 .env
-*.env
-htmlcov/
-.coverage
-gha-creds-*.json
+db_url.txt
+
+# Jupyter
+.ipynb_checkpoints/
+.virtual_documents/
+
+# IDE
+.vscode/
