@@ -49,7 +49,9 @@ if run_btn:
     with st.spinner("Screening against 2,855,310 interactions..."):
         try:
             payload = {"patient_id": "DEMO_PT_001", "drugs": drugs}
-            r1 = requests.post(f"{API_URL}/api/v1/m1/analyze", json=payload, timeout=15)
+            # Strip any trailing slashes from the base URL to prevent 404s
+base_url = API_URL.rstrip('/') 
+r1 = requests.post(f"{base_url}/api/v1/m1/analyze", json=payload, timeout=15)
             r1.raise_for_status()
             m1_data = r1.json()
         except requests.exceptions.ConnectionError:
