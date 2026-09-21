@@ -28,3 +28,8 @@ redis>=4.6
 
 # Config
 pyyaml>=6.0
+redis
+fastapi
+uvicorn
+psycopg2-binary
+streamlit
