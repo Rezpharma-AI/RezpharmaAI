@@ -58,3 +58,35 @@ async def event_stream(redis=Depends(get_redis)):
                 time.sleep(2)
 
     return StreamingResponse(generate(), media_type="text/event-stream")
+
+# ─────────────────────────────────────────────────────────────
+# Phase 3 add-on: research exports + Redis real-time event bus
+# ─────────────────────────────────────────────────────────────
+import json as _json
+import time as _time
+from fastapi.responses import StreamingResponse as _StreamingResponse
+from routers import exports as _exports_router
+from redis_client import get_redis as _get_redis
+
+app.include_router(_exports_router.router)
+
+
+@app.get("/api/v1/events/stream")
+async def event_stream():
+    def generate():
+        r = _get_redis()
+        last_id = "$"
+        while True:
+            try:
+                msgs = r.xread({"rezpharma:events": last_id}, block=5000, count=5)
+                if not msgs:
+                    yield ": keepalive\n\n"
+                    continue
+                for _stream, entries in msgs:
+                    for mid, fields in entries:
+                        last_id = mid
+                        yield "data: " + fields.get("payload", _json.dumps(fields)) + "\n\n"
+            except Exception:
+                yield 'data: {"error": "redis disconnected"}\n\n'
+                _time.sleep(2)
+    return _StreamingResponse(generate(), media_type="text/event-stream")

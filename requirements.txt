@@ -1,18 +1,14 @@
-# ═══════════════════════════════════════════
-# RezpharmaCDSS - API (RezpharmaAI) dependencies
-# Lean build: FastAPI + Auth + Postgres + Redis + Exports
-# ═══════════════════════════════════════════
-
-fastapi>=0.110
+fastapi>=0.110,<1.0
 uvicorn>=0.29
-pydantic>=2.6
+pydantic>=2.6,<3.0
 email-validator>=2.1
-PyJWT>=2.8
+PyJWT>=2.8,<3.0
 passlib>=1.7.4
-bcrypt>=4.0.1
+bcrypt>=4.0.1,<4.1
 python-multipart>=0.0.9
 psycopg2-binary>=2.9.9
-redis>=5.0
+streamlit>=1.32
 requests>=2.31
+redis>=5.0
 pyyaml>=6.0
 reportlab>=4.0.0
