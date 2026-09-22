@@ -10,14 +10,14 @@ app = FastAPI(title="RezpharmaCDSS Platform v4.0")
 
 # CORS
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-   @app.on_event("startup")
-   def startup_event():
-       init_db()  # Creates the researchers and cases tables in Postgres
+@app.on_event("startup")
+def startup_event():
+    init_db()  # Creates the researchers and cases tables in Postgres
 
    # Mount the new v4.0 routers
-   app.include_router(auth_routes.router)
-   app.include_router(modules.router)
-   app.include_router(workspace.router)
+app.include_router(auth_routes.router)
+app.include_router(modules.router)
+app.include_router(workspace.router)
 @app.on_event("startup")
 def startup():
     init_db() # Creates tables if they don't exist
