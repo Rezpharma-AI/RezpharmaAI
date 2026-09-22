@@ -1,5 +1,5 @@
 """
-RezpharmaCDSS · Cloud API (v3.0) — FastAPI orchestration of M1–M4,
+RezpharmaCDSS · Cloud API (v3.1) — FastAPI orchestration of M1–M4,
 the Probabilistic Blackboard and the Decision-Theoretic Advisor.
 
 Policy & Privacy enforcement (site policy, machine-enforced):
@@ -9,6 +9,7 @@ Policy & Privacy enforcement (site policy, machine-enforced):
   • Ephemeral sessions (TTL) + explicit erasure endpoint (GDPR Art. 17).
   • Access logs store hashed IPs and request IDs only — never payloads.
   • Rate limiting + locked CORS origins + policy headers on every response.
+  • v3.1: Echo-safe directional deduplication of M1 DDI hits.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import os
 import random
 import time
 import uuid
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,7 +33,7 @@ from advisor import (POLICY_BANNER, PRIVACY_STATEMENT, CUSUMDriftMonitor,
 from blackboard import (BlackboardIntegrityError, Evidence, NormalPosterior,
                         ParticleSet, ProbabilisticBlackboard, ProvenanceError)
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 ALLOWED_ORIGINS = [o.strip() for o in os.getenv(
     "ALLOWED_ORIGINS",
@@ -135,7 +136,7 @@ class PatientRegimen(BaseModel):
     @classmethod
     def _no_phi(cls, v: str) -> str:
         v = v.strip()
-        if "@" in v or v.replace("-", "").replace(" ", "").isdigit() and len(v) > 8:
+        if "@" in v or (v.replace("-", "").replace(" ", "").isdigit() and len(v) > 8):
             raise ValueError("patient_ref must not resemble an identifier (email/number).")
         return v
 
@@ -373,19 +374,27 @@ def analyze(req: PatientRegimen):
     drugs = [_norm(d) for d in req.drugs]
     female = req.sex == "female"
 
-    # ── M1: live DDI screen → Log-LRs ─────────────────────────────────────────
+    # ── M1: live DDI screen → directional dedup → Log-LRs (echo-safe) ─────────
     hits = _screen_ddis(drugs) or []
+    dedup: Dict[Tuple[str, str], dict] = {}
     for h in hits:
         sev = h["severity"].lower()
         if sev == "none":
             continue
-        lr = 3.2 if sev in ("severe", "contraindicated") else 2.1
-        pid = f"m1:{h['perpetrator'][:8]}+{h['victim'][:8]}"
-        bb.add_log_lr(f"ddi:{h['perpetrator']}+{h['victim']}", lr, pid, "M1_DDI")
+        key = tuple(sorted((h["perpetrator"], h["victim"])))
+        rank = {"contraindicated": 4, "severe": 3, "moderate": 2, "mild": 1}.get(sev, 2)
+        if key not in dedup or rank > dedup[key]["rank"]:
+            dedup[key] = {"hit": h, "rank": rank,
+                          "lr": 3.2 if sev in ("severe", "contraindicated") else 2.1}
+    for key, item in dedup.items():
+        h, lr = item["hit"], item["lr"]
+        sev = h["severity"].lower()
+        pid = f"m1:{key[0][:8]}+{key[1][:8]}"
+        bb.add_log_lr(f"ddi:{key[0]}+{key[1]}", lr, pid, "M1_DDI")
         p = posterior_from_log_lr(lr)
-        log.append(f"M1 · {h['perpetrator']} + {h['victim']} → LogLR +{lr:.1f} ({sev})")
+        log.append(f"M1 · {key[0]} + {key[1]} → LogLR +{lr:.1f} ({sev})")
         raw_alerts.append({"harm_proposition": str(h["mechanism"] or sev)[:60],
-                           "mechanism": f"{h['perpetrator']} + {h['victim']}",
+                           "mechanism": f"{key[0]} + {key[1]} → {h['mechanism'] or ''}",
                            "p_harm": p, "severity": sev, "net_benefit": p * 20.0,
                            "attention_cost": 1.0, "provenance_refs": [pid]})
 
