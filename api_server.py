@@ -1,3 +1,7 @@
+from routers import exports
+from redis_client import get_redis
+from fastapi.responses import StreamingResponse
+import json
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import os
@@ -26,6 +30,7 @@ def startup():
 app.include_router(auth_routes.router)
 app.include_router(modules.router)
 app.include_router(workspace.router)
+app.include_router(exports.router)
 
 # ... (Keep your existing /health, /policy, and /api/v1/analyze endpoints here) ...
 # Ensure /api/v1/analyze now optionally accepts a user token to auto-save the case if requested.
@@ -33,3 +38,23 @@ app.include_router(workspace.router)
 @app.get("/")
 def root():
     return {"service": "RezpharmaCDSS Platform", "version": "4.0", "status": "Modular & Stateful"}
+@app.get("/api/v1/events/stream")
+async def event_stream(redis=Depends(get_redis)):
+    """Server-Sent Events endpoint for live dashboard updates."""
+    async def generate():
+        # Start reading from the latest events in the stream
+        last_id = "0-0"
+        while True:
+            try:
+                # Block for up to 5 seconds waiting for new events
+                messages = redis.xread({"rezpharma:events": last_id}, block=5000, count=1)
+                if messages:
+                    for stream, msgs in messages:
+                        for msg_id, fields in msgs:
+                            last_id = msg_id
+                            yield f"data: {json.dumps(fields)}\n\n"
+            except redis.exceptions.ConnectionError:
+                yield "data: {\"error\": \"Redis disconnected\"}\n\n"
+                time.sleep(2)
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
