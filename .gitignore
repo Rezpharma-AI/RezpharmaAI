@@ -30,4 +30,9 @@ db_url.txt
 .virtual_documents/
 
 # IDE
-.vscode/
+.vscode/data/ 
+url.txt 
+*.db 
+build_v4.py 
+rezpharma_env/ 
+.venv/ 

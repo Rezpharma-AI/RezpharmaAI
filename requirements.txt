@@ -1,35 +1,40 @@
 # ═══════════════════════════════════════════
 # RezpharmaCDSS - CLOUD (Railway) dependencies
-# Lean build: API + Dashboard + PostgreSQL
+# Lean build: API + Dashboard + PostgreSQL + Auth
+# v4.0 — Modular platform (Phase 1+2)
 # ═══════════════════════════════════════════
 
-# Web framework
-fastapi>=0.100
-uvicorn>=0.23
-pydantic>=2.0
+# ── Web framework & ASGI server ──────────────
+fastapi>=0.110,<1.0
+uvicorn>=0.29
 
-# PostgreSQL driver (Railway DB)
-psycopg2-binary>=2.9
-sqlalchemy>=2.0
+# ── Validation & schemas ─────────────────────
+pydantic>=2.6,<3.0
+email-validator>=2.1            # REQUIRED by pydantic EmailStr (auth routes)
 
-# Clinical dashboard
-streamlit>=1.30
+# ── Security: JWT auth + password hashing ────
+PyJWT>=2.8,<3.0
+passlib>=1.7.4
+bcrypt>=4.0.1,<4.1              # PINNED: passlib 1.7.4 breaks on bcrypt>=4.1
+python-multipart>=0.0.9         # OAuth2PasswordBearer form parsing
 
-# Light data/math stack
-numpy>=1.24
-pandas>=2.0
+# ── PostgreSQL driver (Railway DB) ───────────
+psycopg2-binary>=2.9.9
+sqlalchemy>=2.0                 # reserved for ORM / future migrations
+
+# ── Clinical dashboard (gentle-youth) ────────
+streamlit>=1.32
+
+# ── Light data / math stack ──────────────────
+numpy               # PINNED <2.0 for pandas/matplotlib compatibility
+pandas>=2.0,<2.3
 matplotlib>=3.7
 
-# HTTP client (dashboard -> API)
+# ── HTTP client (dashboard -> API, sync) ─────
 requests>=2.31
 
-# Event bus (FHIR worker, later)
-redis>=4.6
+# ── Event bus (FHIR worker / Redis streams) ──
+redis>=5.0
 
-# Config
+# ── Config ───────────────────────────────────
 pyyaml>=6.0
-redis
-fastapi
-uvicorn
-psycopg2-binary
-streamlit
