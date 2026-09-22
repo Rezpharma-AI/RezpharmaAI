@@ -3,6 +3,11 @@ import redis
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 r = redis.from_url(REDIS_URL, decode_responses=True)
+try:
+    r.config_set("stop-writes-on-bgsave-error", "no")
+except Exception:
+    pass
+
 
 PATIENTS = ["pt-001", "pt-002", "pt-003"]
 DRUGS = [["Warfarin", "Amiodarone"], ["Vancomycin", "Furosemide"], ["Tacrolimus", "Clarithromycin"]]
