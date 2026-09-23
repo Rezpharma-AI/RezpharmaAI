@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RezpharmaCDSS — Clinical Dashboard</title>
+<style>
+:root{--bg:#0b1220;--panel:#101a2e;--panel2:#0d1626;--line:#1e2a44;--text:#e5eefb;--muted:#93a4bf;--accent:#22d3ee;--accent2:#34d399;--danger:#f87171;--warn:#fbbf24}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,Arial,sans-serif;line-height:1.6;padding:16px}
+.wrap{max-width:760px;margin:0 auto}
+header{text-align:center;margin-bottom:18px}
+h1{font-size:1.5rem}h1 span{color:var(--accent)}
+.sub{color:var(--muted);font-size:.85rem}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px}
+h4{color:var(--accent);font-size:.9rem;text-transform:uppercase;margin-bottom:10px}
+.step{background:var(--accent);color:#04121a;width:22px;height:22px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:.8rem;margin-right:8px}
+.opt{background:var(--panel2);border:1px solid var(--line);color:var(--muted);font-size:.65rem;padding:2px 8px;border-radius:999px;margin-left:8px}
+label{display:block;color:var(--muted);font-size:.8rem;margin:8px 0 4px}
+input,select{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:16px}
+button{cursor:pointer;padding:12px;border:none;border-radius:8px;font-weight:bold;background:var(--accent);color:#04121a}
+button:disabled{background:var(--muted)}
+.pill-container{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;padding:8px;background:var(--panel2);border:1px dashed var(--line);border-radius:8px}
+.pill{background:var(--accent);color:var(--bg);padding:6px 12px;border-radius:20px;font-size:.85rem;display:flex;align-items:center;gap:6px}
+.pill button{background:none;border:none;color:var(--bg);cursor:pointer;padding:0;font-size:.9rem}
+.vgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#run-btn{width:100%;background:var(--accent);color:#04121a;padding:16px;font-size:1rem;margin:10px 0}
+.bb-state{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;font-family:monospace;font-size:.78rem;color:var(--accent2);min-height:50px;max-height:300px;overflow-y:auto}
+.alert{border:1px solid;border-radius:10px;padding:14px;margin:10px 0}
+.alert.high{border-color:var(--danger);background:rgba(248,113,113,.08)}
+.alert.med{border-color:var(--warn);background:rgba(251,191,36,.07)}
+.alert b{display:block;margin-bottom:4px}
+.action{color:var(--accent2);font-weight:bold}
+.sse-status{font-size:.75rem;padding:8px;background:var(--panel2);border-radius:6px;margin-top:10px}
+.sse-status.active{border:1px solid var(--accent2);color:var(--accent2)}
+.sse-status.error{border:1px solid var(--danger);color:var(--danger)}
+.ward-card{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:12px;margin:8px 0;font-family:monospace;font-size:.85rem}
+.ward-card .status{display:inline-block;padding:2px 8px;border-radius:4px;font-size:.7rem;margin-left:8px}
+.ward-card.alert .status{background:rgba(248,113,113,.3);color:var(--danger)}
+.ward-card.normal .status{background:rgba(52,211,153,.3);color:var(--accent2)}
+a{color:var(--accent);text-decoration:none}
+.footer{text-align:center;color:var(--muted);font-size:.75rem;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <h1>Rezpharma<span>CDSS</span> · Clinical Dashboard</h1>
+ <p class="sub">M1–M4 Blackboard + Live ICU Ward Monitor · <a href="index.html">← rezpharmacdss.me</a></p>
+</header>
+
+<section class="card">
+ <h4><span class="step">1</span> Medications</h4>
+ <div class="pill-container" id="pill-container"></div>
+ <input type="text" id="drug-search" placeholder="Type drug name (Warfarin, Amiodarone, etc.)">
+</section>
+
+<section class="card">
+ <h4><span class="step">2</span> Patient Vitals <span class="opt">OPTIONAL</span></h4>
+ <div class="vgrid">
+ <div><label>Age</label><input type="number" id="age" value="65"></div>
+ <div><label>Weight (kg)</label><input type="number" id="weight" value="75"></div>
+ <div><label>K+ (mEq/L)</label><select id="k"><option value="3.3">3.3 (low)</option><option value="4.2" selected>4.2 (normal)</option><option value="5.5">5.5 (high)</option></select></div>
+ <div><label>QTc (ms)</label><input type="number" id="qtc" value="440"></div>
+ </div>
+</section>
+
+<button id="run-btn">▶ Run Analysis (M1→M3→M4)</button>
+
+<section class="card">
+ <h4>Blackboard Output</h4>
+ <div class="bb-state" id="bb-state"><span style="color:var(--muted)">Ready...</span></div>
+ <div id="advisor-out"></div>
+</section>
+
+<section class="card">
+ <h4><span class="step">3</span> Live ICU Ward Monitor (Redis + SSE)</h4>
+ <div class="sse-status" id="sse-status">🔴 Connecting to telemetry stream...</div>
+ <div id="ward-monitor"></div>
+</section>
+
+<p class="footer">Educational & research use only — not medical advice.</p>
+</div>
+
+<script>
+var DRUGS = ['Warfarin', 'Acetylsalicylic acid', 'Amiodarone', 'Simvastatin', 'Clarithromycin', 'Sotalol', 'Gabapentin', 'Trazodone'];
+var QT = {amiodarone:12, clarithromycin:8, sotalol:15, trazodone:5, haloperidol:8, fingolimod:8, tacrolimus:4, quetiapine:6};
+var selectedDrugs = [];
+
+function el(id) { return document.getElementById(id); }
+function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// Pill management
+function addPill(drug) {
+  if (!drug || selectedDrugs.includes(drug)) return;
+  selectedDrugs.push(drug);
+  var p = document.createElement('div');
+  p.className = 'pill';
+  p.innerHTML = '<span>' + esc(drug) + '</span><button type="button" onclick="removeDrug(\'' + esc(drug) + '\')">×</button>';
+  el('pill-container').appendChild(p);
+}
+
+function removeDrug(drug) {
+  selectedDrugs = selectedDrugs.filter(d => d !== drug);
+  el('pill-container').innerHTML = '';
+  selectedDrugs.forEach(d => addPill(d));
+}
+
+el('drug-search').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') {
+    var val = this.value.trim();
+    if (val) {
+      var match = DRUGS.find(d => d.toLowerCase().includes(val.toLowerCase()));
+      if (match) addPill(match);
+      this.value = '';
+    }
+  }
+});
+
+// Analysis
+function run() {
+  if (selectedDrugs.length < 2) {
+    el('advisor-out').innerHTML = '<p style="color:var(--warn)">⚠️ Add at least 2 drugs</p>';
+    return;
+  }
+  
+  el('bb-state').innerHTML = '<span style="color:var(--accent)">⏳ Analyzing...</span>';
+  
+  fetch('api.php?drugs=' + encodeURIComponent(selectedDrugs.join(',')))
+    .then(r => r.json())
+    .then(j => {
+      var logs = ['M1 · DDI Screen: ' + selectedDrugs.length + ' drugs'];
+      var alerts = [];
+      
+      if (j && j.interactions && j.live) {
+        j.interactions.forEach(it => {
+          if (!/none/i.test(it.severity)) {
+            logs.push('M1 · ' + it.perpetrator + ' + ' + it.victim + ' → ' + it.severity);
+            alerts.push({
+              harm: it.perpetrator + ' + ' + it.victim,
+              mech: it.mechanism,
+              sev: it.severity.toLowerCase()
+            });
+          }
+        });
+      }
+      
+      var K = parseFloat(el('k').value) || 4.2;
+      var qtc = parseFloat(el('qtc').value) || 440;
+      var qtDrugs = selectedDrugs.filter(d => QT[d.toLowerCase()]);
+      if (qtDrugs.length) {
+        var liab = qtDrugs.reduce((s, d) => s + (QT[d.toLowerCase()] || 0), 0);
+        var pot = K < 3.5 ? 22 : (K > 5.2 ? 5 : 0);
+        var eff = qtc + liab + pot;
+        logs.push('M4 · QTc ' + qtc + '+' + liab + '+' + pot + '=' + eff + 'ms');
+        if (eff > 500) alerts.push({harm:'QT prolongation', mech:'eff QTc ' + eff + 'ms', sev:'severe'});
+      }
+      
+      el('bb-state').innerHTML = logs.map(l => '<div>▸ ' + esc(l) + '</div>').join('');
+      
+      var h = '';
+      alerts.forEach(a => {
+        var cls = a.sev === 'severe' ? 'high' : 'med';
+        h += '<div class="alert ' + cls + '"><b>⚠️ ' + esc(a.harm) + '</b><div>' + esc(a.mech) + '</div><div class="action">→ Review & monitor</div></div>';
+      });
+      el('advisor-out').innerHTML = h || '<p style="color:var(--accent2)">✅ No major interactions detected</p>';
+    })
+    .catch(e => {
+      el('bb-state').innerHTML = '<span style="color:var(--danger)">Error querying KB</span>';
+    });
+}
+
+el('run-btn').addEventListener('click', run);
+
+// Pre-populate
+['Warfarin', 'Amiodarone', 'Clarithromycin'].forEach(d => addPill(d));
+
+// SSE Connection
+function initSSE() {
+  var statusEl = el('sse-status');
+  var wardEl = el('ward-monitor');
+  var wards = {};
+  
+  var es = new EventSource('https://rezpharmaai-production-6b6b.up.railway.app/api/v1/events/stream');
+  
+  es.onopen = function() {
+    statusEl.textContent = '🟢 LIVE: Receiving telemetry from Redis stream';
+    statusEl.className = 'sse-status active';
+  };
+  
+  es.onmessage = function(event) {
+    try {
+      var d = JSON.parse(event.data);
+      var ptId = d.patient_id || 'unknown';
+      var v = d.vitals;
+      
+      if (!wards[ptId]) wards[ptId] = {};
+      wards[ptId] = v;
+      
+      var bad = (v.potassium < 3.5 || v.potassium > 5.2 || v.qtc > 450);
+      var cardCls = bad ? 'alert' : 'normal';
+      
+      var html = '';
+      Object.keys(wards).sort().forEach(pt => {
+        var vv = wards[pt];
+        var bad2 = (vv.potassium < 3.5 || vv.potassium > 5.2 || vv.qtc > 450);
+        html += '<div class="ward-card ' + (bad2?'alert':'normal') + '">' +
+          '<b>' + esc(pt) + '</b> <span class="status">' + (bad2?'⚠️ ALERT':'✓ STABLE') + '</span>' +
+          '<div>HR ' + vv.heart_rate + ' · K+ ' + vv.potassium + ' · QTc ' + vv.qtc + ' · Cr ' + vv.creatinine + '</div>' +
+          '</div>';
+      });
+      wardEl.innerHTML = html;
+    } catch(e) {}
+  };
+  
+  es.onerror = function() {
+    statusEl.textContent = '🔴 Stream error. Retrying...';
+    statusEl.className = 'sse-status error';
+  };
+}
+
+initSSE();
+
+// Trigger simulator to push data
+setInterval(function() {
+  fetch('https://rezpharmaai-production-6b6b.up.railway.app/api/v1/sim/tick?key=test&n=3')
+    .catch(() => {});
+}, 10000); // Every 10 seconds
+</script>
+</body>
+</html>
+
