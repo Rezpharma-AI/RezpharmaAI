@@ -504,3 +504,27 @@ def ingest(batch: IngestBatch):
     n = cur.fetchone()[0]
     conn.close()
     return {"ok": True, "ddi_count": n}
+
+
+# ── v4.5: cron-driven server-side ward simulator ──────────
+SIM_KEY = os.getenv("SIM_KEY", "")
+import random as _rnd
+
+@app.get("/api/v1/sim/tick")
+def sim_tick(key: str = "", n: int = 12):
+    if not SIM_KEY or key != SIM_KEY:
+        raise HTTPException(status_code=403, detail="invalid sim key")
+    r = get_redis()
+    pts = ["pt-001", "pt-002", "pt-003"]
+    regs = [["Warfarin", "Amiodarone"], ["Vancomycin", "Furosemide"], ["Tacrolimus", "Clarithromycin"]]
+    now = time.time()
+    for i in range(max(1, min(n, 50))):
+        ev = {"patient_id": _rnd.choice(pts), "timestamp": now - (n - i) * 3.0,
+              "event_type": "vitals_update",
+              "vitals": {"heart_rate": _rnd.randint(60, 110),
+                         "potassium": round(_rnd.uniform(3.2, 5.5), 1),
+                         "qtc": _rnd.randint(400, 480),
+                         "creatinine": round(_rnd.uniform(0.8, 2.5), 1)},
+              "active_drugs": _rnd.choice(regs)}
+        r.xadd("rezpharma:events", {"payload": _json.dumps(ev)}, maxlen=1000)
+    return {"ok": True, "pushed": n}
