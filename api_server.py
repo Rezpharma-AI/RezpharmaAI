@@ -461,3 +461,43 @@ async def event_stream():
                 yield 'data: {"error": "redis disconnected"}\n\n'
                 time.sleep(2)
     return StreamingResponse(generate(), media_type="text/event-stream")
+
+
+# ── v4.2: HTTPS bulk ingest (bypasses blocked DB ports) ──────────────
+from psycopg2.extras import execute_values as _exec_values
+INGEST_SECRET = os.getenv("INGEST_SECRET", "")
+
+
+class IngestBatch(BaseModel):
+    secret: str
+    create_tables: bool = False
+    create_indexes: bool = False
+    drugs: List[List] = Field(default_factory=list)
+    ddis: List[List] = Field(default_factory=list)
+
+
+@app.post("/api/v1/admin/ingest")
+def ingest(batch: IngestBatch):
+    if not INGEST_SECRET or batch.secret != INGEST_SECRET:
+        raise HTTPException(status_code=403, detail="invalid ingest secret")
+    import psycopg2
+    conn = psycopg2.connect(DATABASE_URL)
+    cur = conn.cursor()
+    if batch.create_tables:
+        cur.execute("CREATE TABLE IF NOT EXISTS drugs (drug_id TEXT PRIMARY KEY, generic_name TEXT, qt_liability_mv REAL)")
+        cur.execute("CREATE TABLE IF NOT EXISTS ddi_interactions (perpetrator_drug_id TEXT, victim_drug_id TEXT, mechanism TEXT, severity TEXT, log_lr REAL)")
+        conn.commit()
+    if batch.drugs:
+        _exec_values(cur, "INSERT INTO drugs (drug_id, generic_name, qt_liability_mv) VALUES %s ON CONFLICT (drug_id) DO NOTHING", batch.drugs)
+        conn.commit()
+    if batch.ddis:
+        _exec_values(cur, "INSERT INTO ddi_interactions (perpetrator_drug_id, victim_drug_id, mechanism, severity, log_lr) VALUES %s", batch.ddis)
+        conn.commit()
+    if batch.create_indexes:
+        conn.autocommit = True
+        cur.execute("CREATE INDEX IF NOT EXISTS ix_ddi_p ON ddi_interactions (perpetrator_drug_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS ix_ddi_v ON ddi_interactions (victim_drug_id)")
+    cur.execute("SELECT COUNT(*) FROM ddi_interactions")
+    n = cur.fetchone()[0]
+    conn.close()
+    return {"ok": True, "ddi_count": n}
