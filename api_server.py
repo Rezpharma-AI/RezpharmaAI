@@ -469,6 +469,7 @@ INGEST_SECRET = os.getenv("INGEST_SECRET", "")
 
 
 class IngestBatch(BaseModel):
+    wipe: bool = False
     secret: str
     create_tables: bool = False
     create_indexes: bool = False
@@ -483,6 +484,8 @@ def ingest(batch: IngestBatch):
     import psycopg2
     conn = psycopg2.connect(DATABASE_URL)
     cur = conn.cursor()
+    if getattr(batch, "wipe", False):
+        cur.execute("TRUNCATE TABLE ddi_interactions"); cur.execute("TRUNCATE TABLE drugs"); conn.commit()
     if batch.create_tables:
         cur.execute("CREATE TABLE IF NOT EXISTS drugs (drug_id TEXT PRIMARY KEY, generic_name TEXT, qt_liability_mv REAL)")
         cur.execute("CREATE TABLE IF NOT EXISTS ddi_interactions (perpetrator_drug_id TEXT, victim_drug_id TEXT, mechanism TEXT, severity TEXT, log_lr REAL)")
