@@ -222,7 +222,8 @@ def _screen_ddis(names):
                              "mechanism": mech or "", "severity": (sev or "moderate").capitalize()})
         conn.close()
         return hits
-    except Exception:
+    except Exception as e:
+        print("M1_SCREEN_ERROR:", repr(e))
         return None
 
 
