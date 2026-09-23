@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
+import random as _rnd
 import time
 import uuid
 from typing import Dict, List, Literal, Optional, Tuple
@@ -455,9 +457,10 @@ async def event_stream():
                 for _stream, entries in msgs:
                     for mid, fields in entries:
                         last_id = mid
-                        import json as _j
-                        yield "data: " + fields.get("payload", _j.dumps(fields)) + "\n\n"
-            except Exception:
+                        payload = fields.get("payload", json.dumps(fields))
+                        yield "data: " + payload + "\n\n"
+            except Exception as e:
+                print(f"SSE error: {e}")
                 yield 'data: {"error": "redis disconnected"}\n\n'
                 time.sleep(2)
     return StreamingResponse(generate(), media_type="text/event-stream")
@@ -508,7 +511,6 @@ def ingest(batch: IngestBatch):
 
 # ── v4.5: cron-driven server-side ward simulator ──────────
 SIM_KEY = os.getenv("SIM_KEY", "")
-import random as _rnd
 
 @app.get("/api/v1/sim/tick")
 def sim_tick(key: str = "", n: int = 12):
@@ -526,5 +528,6 @@ def sim_tick(key: str = "", n: int = 12):
                          "qtc": _rnd.randint(400, 480),
                          "creatinine": round(_rnd.uniform(0.8, 2.5), 1)},
               "active_drugs": _rnd.choice(regs)}
-        r.xadd("rezpharma:events", {"payload": _json.dumps(ev)}, maxlen=1000)
+        r.xadd("rezpharma:events", {"payload": json.dumps(ev)}, maxlen=1000)
     return {"ok": True, "pushed": n}
+
