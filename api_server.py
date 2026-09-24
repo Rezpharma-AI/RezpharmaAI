@@ -243,7 +243,11 @@ def _put_session(payload):
 
 @app.on_event("startup")
 def startup_event():
-    init_db()
+    try:
+        init_db()
+        print("DB OK at startup")
+    except Exception as e:
+        print("DB STARTUP ERROR:", repr(e))
 
 
 app.include_router(auth_routes.router)
