@@ -19,9 +19,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from passlib.context import CryptContext
 from pydantic import BaseModel, EmailStr, Field
+from database import connect_db
 
 APP_VERSION = "5.0.0"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_CONFIGURED = bool(DATABASE_URL or os.getenv("PGHOST", "").strip())
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
 SIM_KEY = os.getenv("SIM_KEY", "").strip()
@@ -160,9 +162,9 @@ def _norm(name: str) -> str:
 
 
 def _db_conn():
-    if not DATABASE_URL:
+    if not DB_CONFIGURED:
         raise RuntimeError("DATABASE_URL is not configured")
-    return psycopg2.connect(DATABASE_URL, connect_timeout=10)
+    return connect_db()
 
 
 def _redis_conn():
@@ -191,7 +193,7 @@ def _redis_ok() -> bool:
 
 
 def init_db() -> None:
-    if not DATABASE_URL:
+    if not DB_CONFIGURED:
         print("DB STARTUP: DATABASE_URL not configured")
         return
     conn = _db_conn()
@@ -287,7 +289,7 @@ def _require_user(authorization: Optional[str]) -> dict:
 
 
 def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
-    if not DATABASE_URL:
+    if not DB_CONFIGURED:
         return None
     try:
         conn = _db_conn()
