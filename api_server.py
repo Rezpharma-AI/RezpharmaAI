@@ -297,8 +297,8 @@ def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
         low = [n.strip().lower() for n in names if n.strip()]
         cur.execute("SELECT drug_id, generic_name FROM drugs WHERE lower(generic_name) = ANY(%s)", (low,))
         rows = cur.fetchall()
-        ids = [r[0] for r in rows]
-        name_by_id = {r[0]: r[1] for r in rows}
+        ids = [r["drug_id"] for r in rows]
+        name_by_id = {r["drug_id"]: r["generic_name"] for r in rows}
         hits: List[dict] = []
         if len(ids) >= 2:
             cur.execute(
@@ -311,7 +311,11 @@ def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
                 """,
                 (ids, ids),
             )
-            for p, v, mech, sev in cur.fetchall():
+            for row in cur.fetchall():
+                p = row["perpetrator_drug_id"]
+                v = row["victim_drug_id"]
+                mech = row["mechanism"]
+                sev = row["severity"]
                 hits.append(
                     {
                         "perpetrator": name_by_id.get(p, p),
