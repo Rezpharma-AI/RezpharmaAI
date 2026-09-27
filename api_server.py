@@ -638,7 +638,13 @@ def me(authorization: Optional[str] = Header(default=None)):
 
 @app.post("/api/v1/m1/analyze")
 def m1_analyze(req: LegacyScreenRequest):
-    names = [_norm(d) for d in req.drugs]
+    names = []
+    for d in req.drugs:
+        value = str(d).strip()
+        if value.upper().startswith("DB") and value[2:].isdigit():
+            names.append(value.upper())
+        else:
+            names.append(_norm(value))
     hits = _screen_ddis(names)
     live = hits is not None
     hits = hits or []
