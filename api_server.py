@@ -555,7 +555,25 @@ def health():
     }
     return JSONResponse(status_code=200 if db and rd else 503, content=payload)
 
+@app.get("/api/v1/kb/stats")
+def kb_stats():
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM drugs")
+            drug_count = int(cur.fetchone()["n"])
 
+            cur.execute("SELECT COUNT(*) AS n FROM ddi_interactions")
+            ddi_count = int(cur.fetchone()["n"])
+
+        return {
+            "drugs": drug_count,
+            "ddi_interactions": ddi_count,
+            "adverse_drug_reactions": None,
+            "source": "railway_postgres",
+        }
+    finally:
+        conn.close()
 @app.get("/policy")
 def policy():
     return {
