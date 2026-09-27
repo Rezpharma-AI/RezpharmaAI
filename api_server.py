@@ -1,6 +1,8 @@
+"""RezpharmaCDSS Cloud API v5.0 - corrected production API."""
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -12,14 +14,26 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
-import psycopg2
 import redis
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from passlib.context import CryptContext
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from psycopg2.extras import execute_values
+
+from advisor import (
+    POLICY_BANNER,
+    PRIVACY_STATEMENT,
+    CUSUMDriftMonitor,
+    DecisionTheoreticAdvisor,
+    PolicyGate,
+    PolicyViolationError,
+    posterior_from_log_lr,
+)
+from blackboard import Evidence, NormalPosterior, ParticleSet, ProbabilisticBlackboard
 from database import connect_db
+from redis_client import get_redis
 
 APP_VERSION = "5.0.0"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -30,9 +44,6 @@ SIM_KEY = os.getenv("SIM_KEY", "").strip()
 PSEUDONYM_SALT = os.getenv("PSEUDONYM_SALT", "rezpharma-ephemeral-salt-v5")
 SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "900"))
 ALGORITHM = "HS256"
-
-POLICY_BANNER = "educational-research-only; no-PHI-retained"
-PRIVACY_STATEMENT = "No PHI should be submitted; temporary analysis sessions expire automatically."
 
 app = FastAPI(title="RezpharmaCDSS Cloud API", version=APP_VERSION)
 app.add_middleware(
@@ -49,6 +60,8 @@ app.add_middleware(
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 SESSIONS: Dict[str, dict] = {}
+_RATE: Dict[str, List[float]] = {}
+ADVISOR = DecisionTheoreticAdvisor(max_alerts=3, drift_monitor=CUSUMDriftMonitor())
 
 
 class Labs(BaseModel):
@@ -89,6 +102,22 @@ class PatientRegimen(BaseModel):
     tdm: Optional[TDM] = None
     purpose: str = "research"
     consent_affirmed: bool = False
+
+    @field_validator("sex")
+    @classmethod
+    def validate_sex(cls, value: str) -> str:
+        value = (value or "male").strip().lower()
+        if value not in {"male", "female"}:
+            return "male"
+        return value
+
+    @field_validator("purpose")
+    @classmethod
+    def validate_purpose(cls, value: str) -> str:
+        value = (value or "research").strip().lower()
+        if value not in {"research", "clinical_tool"}:
+            raise ValueError("purpose must be research or clinical_tool")
+        return value
 
 
 class AuthRequest(BaseModel):
@@ -157,8 +186,16 @@ SYNONYMS = {
 
 
 def _norm(name: str) -> str:
-    low = name.strip().lower()
-    return SYNONYMS.get(low, name.strip().title())
+    value = str(name or "").strip()
+    low = value.lower()
+    return SYNONYMS.get(low, value.title())
+
+
+def _norm_preserve_drugbank(name: str) -> str:
+    value = str(name or "").strip()
+    if value.upper().startswith("DB") and value[2:].isdigit():
+        return value.upper()
+    return _norm(value)
 
 
 def _db_conn():
@@ -170,16 +207,22 @@ def _db_conn():
 def _redis_conn():
     if not REDIS_URL:
         raise RuntimeError("REDIS_URL is not configured")
-    return redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=5)
+    return redis.Redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=5,
+    )
 
 
 def _db_ok() -> bool:
     try:
         conn = _db_conn()
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1")
-            cur.fetchone()
-        conn.close()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        finally:
+            conn.close()
         return True
     except Exception:
         return False
@@ -194,47 +237,34 @@ def _redis_ok() -> bool:
 
 def init_db() -> None:
     if not DB_CONFIGURED:
-        print("DB STARTUP: DATABASE_URL not configured")
+        print("DB STARTUP: DATABASE_URL/PGHOST not configured")
         return
+
     conn = _db_conn()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS researchers (
-            id SERIAL PRIMARY KEY,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT NOW()
-        );
-        CREATE TABLE IF NOT EXISTS cases (
-            id SERIAL PRIMARY KEY,
-            researcher_id INT NOT NULL REFERENCES researchers(id) ON DELETE CASCADE,
-            title TEXT NOT NULL,
-            payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-            result JSONB NOT NULL DEFAULT '{}'::jsonb,
-            created_at TIMESTAMP DEFAULT NOW()
-        );
-        CREATE TABLE IF NOT EXISTS drugs (
-            drug_id TEXT PRIMARY KEY,
-            generic_name TEXT NOT NULL,
-            qt_liability_mv REAL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS ddi_interactions (
-            perpetrator_drug_id TEXT NOT NULL,
-            victim_drug_id TEXT NOT NULL,
-            mechanism TEXT,
-            severity TEXT,
-            log_lr REAL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS ix_ddi_p ON ddi_interactions(perpetrator_drug_id);
-        CREATE INDEX IF NOT EXISTS ix_ddi_v ON ddi_interactions(victim_drug_id);
-        CREATE INDEX IF NOT EXISTS ix_cases_researcher ON cases(researcher_id);
-        """
-    )
-    conn.commit()
-    cur.close()
-    conn.close()
-    print("DB OK at startup")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS researchers (
+                    id SERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS cases (
+                    id SERIAL PRIMARY KEY,
+                    researcher_id INT NOT NULL REFERENCES researchers(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    result JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+                """
+            )
+        conn.commit()
+        print("DB OK at startup")
+    finally:
+        conn.close()
 
 
 @app.on_event("startup")
@@ -250,6 +280,17 @@ def startup_event():
 
 @app.middleware("http")
 async def request_middleware(request: Request, call_next):
+    ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    window = [t for t in _RATE.get(ip, []) if now - t < 60.0]
+    if len(window) >= 120:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "rate-limited", "policy": POLICY_BANNER},
+        )
+    window.append(now)
+    _RATE[ip] = window
+
     rid = uuid.uuid4().hex[:12]
     t0 = time.time()
     try:
@@ -257,9 +298,15 @@ async def request_middleware(request: Request, call_next):
     except Exception as exc:
         print(f"[error] rid={rid} path={request.url.path} error={repr(exc)}")
         raise
+
     response.headers["X-Request-ID"] = rid
     response.headers["X-CDSS-Policy"] = POLICY_BANNER
-    print(f"[access] rid={rid} {request.method} {request.url.path} {response.status_code} {int((time.time()-t0)*1000)}ms")
+    ms = int((time.time() - t0) * 1000)
+    ip_hash = hashlib.sha256(ip.encode()).hexdigest()[:8]
+    print(
+        f"[access] rid={rid} ip={ip_hash} {request.method} "
+        f"{request.url.path} {response.status_code} {ms}ms"
+    )
     return response
 
 
@@ -268,7 +315,7 @@ def _create_token(email: str, user_id: int) -> str:
         raise HTTPException(503, "JWT_SECRET is not configured")
     payload = {
         "sub": email,
-        "id": user_id,
+        "id": int(user_id),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=60),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=ALGORITHM)
@@ -279,6 +326,7 @@ def _require_user(authorization: Optional[str]) -> dict:
         raise HTTPException(401, "Missing Bearer token")
     if not JWT_SECRET:
         raise HTTPException(503, "JWT_SECRET is not configured")
+
     token = authorization.split(" ", 1)[1].strip()
     try:
         return jwt.decode(token, JWT_SECRET, algorithms=[ALGORITHM])
@@ -291,52 +339,57 @@ def _require_user(authorization: Optional[str]) -> dict:
 def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
     if not DB_CONFIGURED:
         return None
+
+    clean = [str(n).strip() for n in names if str(n).strip()]
+    if not clean:
+        return []
+
     try:
         conn = _db_conn()
-        cur = conn.cursor()
-        clean = [n.strip() for n in names if n.strip()]
-        low = [n.lower() for n in clean]
-
-        cur.execute(
-            """
-            SELECT drug_id, generic_name
-            FROM drugs
-            WHERE lower(generic_name) = ANY(%s)
-               OR drug_id = ANY(%s)
-            """,
-            (low, clean),
-        )
-        rows = cur.fetchall()
-        ids = [r["drug_id"] for r in rows]
-        name_by_id = {r["drug_id"]: r["generic_name"] for r in rows}
-        hits: List[dict] = []
-        if len(ids) >= 2:
-            cur.execute(
-                """
-                SELECT perpetrator_drug_id, victim_drug_id, mechanism, severity
-                FROM ddi_interactions
-                WHERE perpetrator_drug_id = ANY(%s)
-                  AND victim_drug_id = ANY(%s)
-                LIMIT 50
-                """,
-                (ids, ids),
-            )
-            for row in cur.fetchall():
-                p = row["perpetrator_drug_id"]
-                v = row["victim_drug_id"]
-                mech = row["mechanism"]
-                sev = row["severity"]
-                hits.append(
-                    {
-                        "perpetrator": name_by_id.get(p, p),
-                        "victim": name_by_id.get(v, v),
-                        "mechanism": mech or "",
-                        "severity": (sev or "moderate").capitalize(),
-                    }
+        try:
+            with conn.cursor() as cur:
+                low = [n.lower() for n in clean]
+                cur.execute(
+                    """
+                    SELECT drug_id, generic_name
+                    FROM drugs
+                    WHERE lower(generic_name) = ANY(%s)
+                       OR drug_id = ANY(%s)
+                    """,
+                    (low, [n.upper() if n.upper().startswith("DB") and n[2:].isdigit() else n for n in clean]),
                 )
-        cur.close()
-        conn.close()
-        return hits
+                rows = cur.fetchall()
+                ids = [r["drug_id"] for r in rows]
+                name_by_id = {r["drug_id"]: r["generic_name"] for r in rows}
+
+                hits: List[dict] = []
+                if len(ids) >= 2:
+                    cur.execute(
+                        """
+                        SELECT perpetrator_drug_id, victim_drug_id, mechanism, severity, log_lr
+                        FROM ddi_interactions
+                        WHERE perpetrator_drug_id = ANY(%s)
+                          AND victim_drug_id = ANY(%s)
+                        LIMIT 50
+                        """,
+                        (ids, ids),
+                    )
+                    for row in cur.fetchall():
+                        p = row["perpetrator_drug_id"]
+                        v = row["victim_drug_id"]
+                        sev = (row["severity"] or "moderate").capitalize()
+                        hits.append(
+                            {
+                                "perpetrator": name_by_id.get(p, p),
+                                "victim": name_by_id.get(v, v),
+                                "mechanism": row["mechanism"] or "",
+                                "severity": sev,
+                                "log_lr": float(row["log_lr"] or 0.0),
+                            }
+                        )
+                return hits
+        finally:
+            conn.close()
     except Exception as exc:
         print("M1_SCREEN_ERROR:", repr(exc))
         return None
@@ -351,22 +404,22 @@ def _cockcroft(age: float, wt: float, scr: float, female: bool) -> float:
 def _kinetic_gfr(series: List[float], dt_h: float, age: float, wt: float, female: bool) -> float:
     if len(series) < 2:
         return 0.0
-    c1, c2 = series[0], series[-1]
+    c1, c2 = series[0] * 10.0, series[-1] * 10.0
     dt_min = max(dt_h, 0.5) * 60.0
     v = 0.6 * wt
-    scr_mid = (c1 + c2) / 2.0
-    cl_ss = _cockcroft(age, wt, scr_mid, female)
-    g = cl_ss * scr_mid
+    scr_mid = (series[0] + series[-1]) / 2.0
+    cl_ss = _cockcroft(age, wt, scr_mid, female) / 1000.0
+    g = cl_ss * (scr_mid * 10.0)
     dcdt = (c2 - c1) / dt_min
-    cl = (g - v * dcdt) / max(scr_mid, 0.01)
-    return min(max(cl, 5.0), 200.0)
+    cl = (g - v * dcdt) / max((c1 + c2) / 2.0, 0.01)
+    return min(max(cl * 1000.0, 5.0), 200.0)
 
 
 def _sd(values: List[float]) -> float:
     if len(values) < 2:
         return 0.0
-    m = sum(values) / len(values)
-    return math.sqrt(sum((x - m) ** 2 for x in values) / (len(values) - 1))
+    mean = sum(values) / len(values)
+    return math.sqrt(sum((x - mean) ** 2 for x in values) / (len(values) - 1))
 
 
 def _bocpd_lite(series: List[float]) -> float:
@@ -374,187 +427,58 @@ def _bocpd_lite(series: List[float]) -> float:
         return 0.0
     best = 0.0
     for t in range(1, len(series)):
-        b, a = series[:t], series[t:]
-        s1, s2 = _sd(b) or 0.05, _sd(a) or 0.05
-        denom = math.sqrt(s1 * s1 / len(b) + s2 * s2 / len(a))
-        z = abs(sum(a) / len(a) - sum(b) / len(b)) / denom
+        before, after = series[:t], series[t:]
+        s1, s2 = _sd(before) or 0.05, _sd(after) or 0.05
+        denom = math.sqrt(s1 * s1 / len(before) + s2 * s2 / len(after))
+        z = abs(sum(after) / len(after) - sum(before) / len(before)) / denom
         best = max(best, 1.0 / (1.0 + math.exp(-(z - 2.0))))
     return best
 
 
 def _child_pugh(alb: float, bili: float, inr: float, asc: int, enc: int) -> Tuple[int, str]:
-    s = (
+    score = (
         (1 if alb > 3.5 else (2 if alb >= 2.8 else 3))
         + (1 if bili < 2.0 else (2 if bili <= 3.0 else 3))
         + (1 if inr < 1.7 else (2 if inr <= 2.3 else 3))
         + int(asc)
         + int(enc)
     )
-    return s, ("A" if s <= 6 else ("B" if s <= 9 else "C"))
+    return score, "A" if score <= 6 else ("B" if score <= 9 else "C")
 
 
 def _fuse_ef(meas: List[Tuple[float, float]]) -> Optional[dict]:
     if not meas:
         return None
-    num = sum(ef / (s * s) for ef, s in meas)
-    den = sum(1.0 / (s * s) for _ef, s in meas)
+    num = sum(ef / (sd * sd) for ef, sd in meas)
+    den = sum(1.0 / (sd * sd) for _ef, sd in meas)
     mu = num / den
-    sd = math.sqrt(1.0 / den)
-    return {"mu": mu, "sd": sd, "lo": mu - 1.96 * sd - 2.5, "hi": mu + 1.96 * sd + 2.5}
-
-
-def _posterior_from_lr(lr: float) -> float:
-    return 1.0 - (1.0 / (1.0 + math.exp(lr)))
-
-
-def _build_recommendations(raw_alerts: List[dict]) -> dict:
-    ranked = sorted(raw_alerts, key=lambda a: (a.get("net_benefit", 0), a.get("p_harm", 0)), reverse=True)
-    selected = ranked[:3]
-    suppressed = ranked[3:]
-    for alert in selected:
-        alert.setdefault("recommended_action", "Review and document the finding.")
-        alert.setdefault("expected_utility_table", {"review": round(alert.get("net_benefit", 0), 3), "ignore": 0.0})
-    total = round(sum(float(a.get("net_benefit", 0)) for a in selected), 3)
+    sigma = math.sqrt(1.0 / den)
     return {
-        "selected_alerts": selected,
-        "suppressed_propositions": [a.get("harm_proposition", "") for a in suppressed],
-        "suppressed_count": len(suppressed),
-        "knapsack": {"budget_units": 3, "total_net_benefit": total},
+        "mu": mu,
+        "sd": sigma,
+        "lo": mu - 1.96 * sigma - 2.5,
+        "hi": mu + 1.96 * sigma + 2.5,
     }
 
 
-def _analyze(req: PatientRegimen) -> dict:
-    if req.purpose not in {"research", "clinical_tool"}:
-        raise HTTPException(400, "purpose must be research or clinical_tool")
-    if req.purpose == "clinical_tool" and not req.consent_affirmed:
-        raise HTTPException(403, "consent_affirmed is required for clinical_tool mode")
-
-    drugs = [_norm(d) for d in req.drugs]
-    log: List[str] = []
-    raw_alerts: List[dict] = []
-    blackboard = {"posteriors": {}}
-
-    hits = _screen_ddis(drugs)
-    if hits is not None:
-        for h in hits:
-            sev = h["severity"].lower()
-            if sev == "none":
-                continue
-            lr = 3.2 if sev in {"severe", "contraindicated"} else 2.1
-            p = _posterior_from_lr(lr)
-            raw_alerts.append(
-                {
-                    "harm_proposition": f"DDI: {h['perpetrator']} + {h['victim']}",
-                    "mechanism": h.get("mechanism", sev),
-                    "p_harm": p,
-                    "severity": sev,
-                    "net_benefit": p * 20.0,
-                    "attention_cost": 1.0,
-                    "provenance_refs": ["m1:ddi"],
-                    "recommended_action": "Review the interacting regimen.",
-                }
-            )
-        log.append(f"M1 · live PostgreSQL screening · {len(hits)} interaction rows returned")
-    else:
-        log.append("M1 · PostgreSQL unavailable · fallback mode")
-
-    k_val = req.labs.potassium if req.labs.potassium is not None else 4.2
-    blackboard["posteriors"]["m3:k"] = {"mu": k_val, "sd": 0.15}
-    cp_score, cp_cls = _child_pugh(
-        req.labs.albumin, req.labs.bilirubin, req.labs.inr, req.labs.ascites, req.labs.encephalopathy
+def _m2_map_particles(dose, observations, cl_pop, v_pop):
+    grid, best = [], -math.inf
+    for i in range(61):
+        cl = cl_pop * math.exp(-1.2 + 2.4 * i / 60.0)
+        for j in range(41):
+            v = v_pop * math.exp(-0.8 + 1.6 * j / 40.0)
+            ke = cl / v
+            ll = -0.5 * (math.log(cl / cl_pop) / 0.3) ** 2
+            ll += -0.5 * (math.log(v / v_pop) / 0.25) ** 2
+            for t, concentration in observations:
+                cp = (dose / v) * math.exp(-ke * t)
+                ll += -0.5 * ((concentration - cp) / (0.15 * concentration)) ** 2
+            grid.append((cl, ll))
+            best = max(best, ll)
+    return ParticleSet(
+        samples=tuple(item[0] for item in grid),
+        weights=tuple(math.exp(item[1] - best) for item in grid),
     )
-    log.append(f"M3 · Child-Pugh {cp_cls} (score {cp_score})")
-    if cp_cls != "A":
-        p = _posterior_from_lr(2.2 if cp_cls == "C" else 1.4)
-        raw_alerts.append(
-            {
-                "harm_proposition": f"Hepatic impairment (Child-Pugh {cp_cls})",
-                "mechanism": f"Score {cp_score} → weighted dose adjustment",
-                "p_harm": p,
-                "severity": "severe" if cp_cls == "C" else "moderate",
-                "net_benefit": p * 18.0,
-                "attention_cost": 1.0,
-                "provenance_refs": ["m3:childpugh"],
-                "recommended_action": "Review hepatic function and dose requirements.",
-            }
-        )
-
-    if len(req.labs.scr_series) >= 2:
-        kegfr = _kinetic_gfr(req.labs.scr_series, req.labs.scr_interval_h, req.age, req.weight_kg, req.sex == "female")
-        pcp = _bocpd_lite(req.labs.scr_series)
-        blackboard["posteriors"]["m3:kegfr"] = {"mu": kegfr, "sd": 15.0}
-        log.append(f"M3 · keGFR = {kegfr:.0f} mL/min · BOCPD P(change) = {pcp:.2f}")
-        if kegfr < 45:
-            p = _posterior_from_lr(1.8)
-            raw_alerts.append(
-                {
-                    "harm_proposition": "Kinetic AKI / falling GFR",
-                    "mechanism": f"keGFR {kegfr:.0f} mL/min",
-                    "p_harm": p,
-                    "severity": "severe",
-                    "net_benefit": p * 22.0,
-                    "attention_cost": 1.0,
-                    "provenance_refs": ["m3:kegfr"],
-                    "recommended_action": "Review renal trajectory and dose adjustment.",
-                }
-            )
-
-    meas = [(m, s) for m, s in ((req.imaging.ef_echo, 5.0), (req.imaging.ef_pocus, 8.0), (req.imaging.ef_cmr, 3.0)) if m is not None]
-    ef = _fuse_ef(meas)
-    if ef:
-        blackboard["posteriors"]["m4:ef"] = {"mu": ef["mu"], "sd": ef["sd"]}
-        log.append(f"M4 · fused LVEF = {ef['mu']:.1f}% ± {ef['sd']:.1f}")
-        if ef["mu"] < 40:
-            p = _posterior_from_lr(1.5)
-            raw_alerts.append(
-                {
-                    "harm_proposition": "Reduced LVEF (fused imaging)",
-                    "mechanism": f"EF {ef['mu']:.0f}%",
-                    "p_harm": p,
-                    "severity": "moderate",
-                    "net_benefit": p * 16.0,
-                    "attention_cost": 1.0,
-                    "provenance_refs": ["m4:ef"],
-                    "recommended_action": "Review cardiac function context.",
-                }
-            )
-
-    liab = sum(QT_LIABILITY.get(d.lower(), 0) for d in drugs)
-    if liab > 0:
-        pot = 22.0 if k_val < 3.5 else (8.0 if k_val < 3.8 else (5.0 if k_val > 5.2 else 0.0))
-        eff = req.labs.baseline_qtc + liab + pot
-        p_tox = 1.0 / (1.0 + math.exp(-(eff - 500.0) / 12.0))
-        log.append(f"M4·M1 · QTc {req.labs.baseline_qtc:.0f}+{liab}+{pot:.0f} = {eff:.0f} ms → P(tox) = {p_tox*100:.1f}%")
-        if p_tox > 0.05:
-            raw_alerts.append(
-                {
-                    "harm_proposition": "QT prolongation / Torsades",
-                    "mechanism": f"eff QTc {eff:.0f} ms · K+ {k_val:.1f}",
-                    "p_harm": p_tox,
-                    "severity": "severe" if p_tox > 0.2 else "moderate",
-                    "net_benefit": p_tox * 25.0,
-                    "attention_cost": 1.0,
-                    "provenance_refs": ["m3:k", "m1:qt"],
-                    "recommended_action": "Review QT-prolonging regimen and electrolytes.",
-                }
-            )
-
-    recommendations = _build_recommendations(raw_alerts)
-    return {
-        "session_id": _put_session({"pseudonym": secrets.token_hex(8), "recommendations": recommendations}),
-        "reasoning_log": log,
-        "fused_gfr": blackboard["posteriors"].get("m3:kegfr"),
-        "blackboard": blackboard,
-        "recommendations": recommendations,
-        "policy": POLICY_BANNER,
-    }
-
-
-def _put_session(payload: dict) -> str:
-    sid = uuid.uuid4().hex[:12]
-    payload["created"] = time.time()
-    SESSIONS[sid] = payload
-    return sid
 
 
 def _sweep_sessions():
@@ -563,9 +487,59 @@ def _sweep_sessions():
         SESSIONS.pop(sid, None)
 
 
+def _put_session(payload: dict) -> str:
+    _sweep_sessions()
+    sid = uuid.uuid4().hex[:12]
+    payload["created"] = time.time()
+    SESSIONS[sid] = payload
+    return sid
+
+
+def _drug_search(q: str, limit: int) -> List[dict]:
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            ql = q.lower()
+            contains = "%" + ql + "%"
+            prefix = ql + "%"
+            id_contains = "%" + q.upper() + "%"
+            cur.execute(
+                """
+                SELECT drug_id, generic_name
+                FROM drugs
+                WHERE lower(generic_name) LIKE %s
+                   OR lower(drug_id) LIKE %s
+                ORDER BY
+                    CASE
+                        WHEN lower(generic_name) = %s THEN 0
+                        WHEN lower(generic_name) LIKE %s THEN 1
+                        WHEN upper(drug_id) LIKE %s THEN 2
+                        ELSE 3
+                    END,
+                    generic_name
+                LIMIT %s
+                """,
+                (contains, contains, ql, prefix, id_contains, limit),
+            )
+            return [
+                {
+                    "drug_id": row["drug_id"],
+                    "generic_name": row["generic_name"],
+                }
+                for row in cur.fetchall()
+            ]
+    finally:
+        conn.close()
+
+
 @app.get("/")
 def root():
-    return {"service": "RezpharmaCDSS Cloud API", "version": APP_VERSION, "policy": POLICY_BANNER}
+    return {
+        "service": "RezpharmaCDSS Cloud API",
+        "version": APP_VERSION,
+        "policy": POLICY_BANNER,
+        "modules": ["M1_DDI", "M2_PKPD", "M3_LABS", "M4_IMAGING", "BLACKBOARD", "ADVISOR"],
+    }
 
 
 @app.get("/health")
@@ -577,32 +551,58 @@ def health():
         "version": APP_VERSION,
         "kb": "postgres" if db else "offline",
         "redis": "ok" if rd else "offline",
+        "drugs_table": db,
     }
     return JSONResponse(status_code=200 if db and rd else 503, content=payload)
 
 
 @app.get("/policy")
 def policy():
-    return {"clinical_policy": POLICY_BANNER, "privacy": PRIVACY_STATEMENT}
+    return {
+        "clinical_policy": POLICY_BANNER,
+        "privacy": PRIVACY_STATEMENT,
+        "alert_budget": ADVISOR.max_alerts,
+    }
+
+
+@app.get("/api/v1/drugs/search")
+def drug_search(q: str = "", limit: int = 8):
+    q = (q or "").strip()
+    try:
+        limit = max(1, min(int(limit or 8), 20))
+    except (TypeError, ValueError):
+        limit = 8
+
+    if len(q) < 2:
+        return []
+    if not DB_CONFIGURED:
+        raise HTTPException(503, "Drug knowledge base unavailable")
+
+    try:
+        return _drug_search(q, limit)
+    except Exception as exc:
+        print("DRUG_SEARCH_ERROR:", repr(exc))
+        raise HTTPException(503, "Drug knowledge base unavailable")
 
 
 @app.post("/api/v1/auth/register")
 def register(req: AuthRequest):
     try:
         conn = _db_conn()
-        cur = conn.cursor()
-        email = str(req.email).lower()
-        cur.execute("SELECT id FROM researchers WHERE email=%s", (email,))
-        if cur.fetchone():
-            raise HTTPException(400, "Email already registered")
-        cur.execute(
-            "INSERT INTO researchers(email, password_hash) VALUES(%s,%s) RETURNING id",
-            (email, pwd_context.hash(req.password)),
-        )
-        user_id = cur.fetchone()[0]
-        conn.commit()
-        cur.close()
-        conn.close()
+        try:
+            with conn.cursor() as cur:
+                email = str(req.email).lower()
+                cur.execute("SELECT id FROM researchers WHERE email=%s", (email,))
+                if cur.fetchone():
+                    raise HTTPException(400, "Email already registered")
+                cur.execute(
+                    "INSERT INTO researchers(email, password_hash) VALUES(%s,%s) RETURNING id",
+                    (email, pwd_context.hash(req.password)),
+                )
+                user_id = cur.fetchone()["id"]
+            conn.commit()
+        finally:
+            conn.close()
         return {"access_token": _create_token(email, user_id)}
     except HTTPException:
         raise
@@ -615,15 +615,17 @@ def register(req: AuthRequest):
 def login(req: AuthRequest):
     try:
         conn = _db_conn()
-        cur = conn.cursor()
-        email = str(req.email).lower()
-        cur.execute("SELECT id, password_hash FROM researchers WHERE email=%s", (email,))
-        row = cur.fetchone()
-        cur.close()
-        conn.close()
-        if not row or not pwd_context.verify(req.password, row[1]):
+        try:
+            with conn.cursor() as cur:
+                email = str(req.email).lower()
+                cur.execute("SELECT id, password_hash FROM researchers WHERE email=%s", (email,))
+                row = cur.fetchone()
+        finally:
+            conn.close()
+
+        if not row or not pwd_context.verify(req.password, row["password_hash"]):
             raise HTTPException(401, "Invalid credentials")
-        return {"access_token": _create_token(email, row[0])}
+        return {"access_token": _create_token(email, row["id"])}
     except HTTPException:
         raise
     except Exception as exc:
@@ -638,13 +640,7 @@ def me(authorization: Optional[str] = Header(default=None)):
 
 @app.post("/api/v1/m1/analyze")
 def m1_analyze(req: LegacyScreenRequest):
-    names = []
-    for d in req.drugs:
-        value = str(d).strip()
-        if value.upper().startswith("DB") and value[2:].isdigit():
-            names.append(value.upper())
-        else:
-            names.append(_norm(value))
+    names = [_norm_preserve_drugbank(d) for d in req.drugs]
     hits = _screen_ddis(names)
     live = hits is not None
     hits = hits or []
@@ -654,13 +650,248 @@ def m1_analyze(req: LegacyScreenRequest):
             "victim": " + ".join(names),
             "mechanism": "No clinically significant interaction detected or knowledge base unavailable.",
             "severity": "None",
+            "log_lr": 0.0,
         }]
     return {
         "interactions": hits,
-        "interactions_found": len(hits),
+        "interactions_found": len(hits) if hits and hits[0].get("severity") != "None" else 0,
         "drugs_analyzed": len(names),
         "live": live,
         "source": "railway_postgres" if live else "fallback",
+        "policy": POLICY_BANNER,
+    }
+
+
+def _analyze(req: PatientRegimen) -> dict:
+    gate = PolicyGate(purpose=req.purpose, consent_affirmed=req.consent_affirmed)
+    try:
+        gate.enforce()
+    except PolicyViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    bb = ProbabilisticBlackboard(
+        patient_ref=req.patient_ref,
+        purpose=req.purpose,
+        salt=PSEUDONYM_SALT,
+    )
+    log: List[str] = []
+    raw_alerts: List[dict] = []
+    drugs = [_norm_preserve_drugbank(d) for d in req.drugs]
+    female = req.sex == "female"
+
+    hits = _screen_ddis(drugs) or []
+    dedup: Dict[Tuple[str, str], dict] = {}
+    for hit in hits:
+        severity = str(hit.get("severity", "moderate")).lower()
+        if severity == "none":
+            continue
+
+        key = tuple(sorted((str(hit["perpetrator"]), str(hit["victim"]))))
+        severity_rank = {
+            "contraindicated": 4,
+            "severe": 3,
+            "moderate": 2,
+            "mild": 1,
+        }.get(severity, 2)
+        if key not in dedup or severity_rank > dedup[key]["rank"]:
+            lr = float(hit.get("log_lr") or (3.2 if severity in {"severe", "contraindicated"} else 2.1))
+            dedup[key] = {"hit": hit, "rank": severity_rank, "lr": lr}
+
+    for key, item in dedup.items():
+        hit = item["hit"]
+        lr = item["lr"]
+        severity = str(hit["severity"]).lower()
+        pid = f"m1:{key[0][:8]}+{key[1][:8]}"
+        bb.add_log_lr(f"ddi:{key[0]}+{key[1]}", lr, pid, "M1_DDI")
+        p_harm = posterior_from_log_lr(lr)
+        log.append(f"M1 · {key[0]} + {key[1]} → LogLR +{lr:.1f} ({severity})")
+        raw_alerts.append({
+            "harm_proposition": f"DDI: {key[0]} + {key[1]}",
+            "mechanism": hit.get("mechanism", ""),
+            "p_harm": p_harm,
+            "severity": severity,
+            "net_benefit": p_harm * 20.0,
+            "attention_cost": 1.0,
+            "provenance_refs": [pid],
+            "recommended_action": "Review the interacting regimen.",
+        })
+
+    k_val = req.labs.potassium if req.labs.potassium is not None else 4.2
+    bb.add_evidence(
+        Evidence("m3:k", "M3_LABS", NormalPosterior(k_val, 0.15), "serum potassium covariate")
+    )
+
+    cp_score, cp_cls = _child_pugh(
+        req.labs.albumin,
+        req.labs.bilirubin,
+        req.labs.inr,
+        req.labs.ascites,
+        req.labs.encephalopathy,
+    )
+    log.append(f"M3 · Child-Pugh {cp_cls} (score {cp_score})")
+    if cp_cls != "A":
+        p_harm = posterior_from_log_lr(2.2 if cp_cls == "C" else 1.4)
+        raw_alerts.append({
+            "harm_proposition": f"Hepatic impairment (Child-Pugh {cp_cls})",
+            "mechanism": f"Score {cp_score} → weighted dose adjustment",
+            "p_harm": p_harm,
+            "severity": "severe" if cp_cls == "C" else "moderate",
+            "net_benefit": p_harm * 18.0,
+            "attention_cost": 1.0,
+            "provenance_refs": ["m3:childpugh"],
+            "recommended_action": "Review hepatic function and dose requirements.",
+        })
+
+    egfr_post: Optional[NormalPosterior] = None
+    if len(req.labs.scr_series) >= 2:
+        kegfr = _kinetic_gfr(
+            req.labs.scr_series,
+            req.labs.scr_interval_h,
+            req.age,
+            req.weight_kg,
+            female,
+        )
+        p_change = _bocpd_lite(req.labs.scr_series)
+        egfr_post = NormalPosterior(kegfr, 15.0)
+        bb.add_evidence(Evidence("m3:kegfr", "M3_LABS", egfr_post, "kinetic GFR posterior"))
+        log.append(f"M3 · keGFR = {kegfr:.0f} mL/min · BOCPD P(change) = {p_change:.2f}")
+        if kegfr < 45:
+            p_harm = posterior_from_log_lr(1.8)
+            raw_alerts.append({
+                "harm_proposition": "Kinetic AKI / falling GFR",
+                "mechanism": f"keGFR {kegfr:.0f} mL/min",
+                "p_harm": p_harm,
+                "severity": "severe",
+                "net_benefit": p_harm * 22.0,
+                "attention_cost": 1.0,
+                "provenance_refs": ["m3:kegfr"],
+                "recommended_action": "Review renal trajectory and dose adjustment.",
+            })
+
+    measurements = [
+        (m, sd)
+        for m, sd in (
+            (req.imaging.ef_echo, 5.0),
+            (req.imaging.ef_pocus, 8.0),
+            (req.imaging.ef_cmr, 3.0),
+        )
+        if m is not None
+    ]
+    ef = _fuse_ef(measurements)
+    if ef:
+        bb.add_evidence(
+            Evidence(
+                "m4:ef",
+                "M4_IMAGING",
+                NormalPosterior(ef["mu"], ef["sd"]),
+                "precision-weighted LVEF fusion",
+            )
+        )
+        log.append(f"M4 · fused LVEF = {ef['mu']:.1f}% ± {ef['sd']:.1f}")
+        if ef["mu"] < 40:
+            p_harm = posterior_from_log_lr(1.5)
+            raw_alerts.append({
+                "harm_proposition": "Reduced LVEF (fused imaging)",
+                "mechanism": f"EF {ef['mu']:.0f}% with precision-weighted fusion",
+                "p_harm": p_harm,
+                "severity": "moderate",
+                "net_benefit": p_harm * 16.0,
+                "attention_cost": 1.0,
+                "provenance_refs": ["m4:ef"],
+                "recommended_action": "Review cardiac function context.",
+            })
+
+    fused_gfr = None
+    if req.tdm and req.tdm.level1 is not None:
+        tdm_name = req.tdm.drug.lower()
+        pk_key = next((key for key in PK_PRIORS if key in tdm_name), None)
+        priors = PK_PRIORS.get(pk_key, {"cl": 5.0, "v": 50.0})
+        observations = [(req.tdm.t1_h, req.tdm.level1)]
+        if req.tdm.level2 is not None:
+            observations.append((req.tdm.t2_h, req.tdm.level2))
+
+        particles = _m2_map_particles(
+            req.tdm.dose_mg,
+            observations,
+            priors["cl"],
+            priors["v"],
+        )
+        bb.add_evidence(Evidence("m2:cl", "M2_PKPD", particles, "TDM MAP particle posterior"))
+        moments = particles.moments()
+        log.append(f"M2 · MAP posterior CL = {moments.mu:.1f} L/h ± {moments.sigma:.1f}")
+
+        if egfr_post is not None:
+            fused = ProbabilisticBlackboard.fuse_gls(
+                [
+                    (egfr_post.mu, egfr_post.sigma),
+                    (moments.mu * (1000.0 / 60.0), 20.0),
+                ],
+                rho=0.6,
+            )
+            bb.add_evidence(
+                Evidence("fusion:gls_gfr", "BLACKBOARD", fused, "GLS covariance-aware GFR fusion")
+            )
+            fused_gfr = {
+                "mu": round(fused.mu, 1),
+                "sigma": round(fused.sigma, 1),
+            }
+            log.append(
+                f"Fusion · GLS GFR = {fused.mu:.0f} ± {fused.sigma:.0f} mL/min"
+            )
+            egfr_post = fused
+
+    k_post = bb.posterior("m3:k") or NormalPosterior(k_val, 0.15)
+    liab = sum(
+        QT_LIABILITY.get(d.lower(), 0)
+        for d in drugs
+        if not (d.upper().startswith("DB") and d[2:].isdigit())
+    )
+    if liab > 0:
+        potassium_penalty = (
+            22.0
+            if k_post.mu < 3.5
+            else 8.0
+            if k_post.mu < 3.8
+            else 5.0
+            if k_post.mu > 5.2
+            else 0.0
+        )
+        effective_qtc = req.labs.baseline_qtc + liab + potassium_penalty
+        p_tox = 1.0 / (1.0 + math.exp(-(effective_qtc - 500.0) / 12.0))
+        log.append(
+            f"M4·M1 · QTc {req.labs.baseline_qtc:.0f}+{liab}+{potassium_penalty:.0f} "
+            f"= {effective_qtc:.0f} ms → P(tox) = {p_tox * 100:.1f}%"
+        )
+        if p_tox > 0.05:
+            raw_alerts.append({
+                "harm_proposition": "QT prolongation / Torsades",
+                "mechanism": f"eff QTc {effective_qtc:.0f} ms · K+ {k_post.mu:.1f}",
+                "p_harm": p_tox,
+                "severity": "severe" if p_tox > 0.2 else "moderate",
+                "net_benefit": p_tox * 25.0,
+                "attention_cost": 1.0,
+                "provenance_refs": ["m3:k", "m1:qt"],
+                "recommended_action": "Review QT-prolonging regimen and electrolytes.",
+            })
+
+    try:
+        recommendations = ADVISOR.process_alerts(raw_alerts, gate)
+    except PolicyViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    snapshot = bb.snapshot()
+    session_id = _put_session(
+        {
+            "pseudonym": bb.pseudonym,
+            "recommendations": recommendations,
+        }
+    )
+    return {
+        "session_id": session_id,
+        "reasoning_log": log,
+        "fused_gfr": fused_gfr,
+        "blackboard": snapshot,
+        "recommendations": recommendations,
         "policy": POLICY_BANNER,
     }
 
@@ -676,16 +907,28 @@ def module_m3(payload: dict):
     series = [float(x) for x in payload.get("scr_series", [])]
     interval = float(payload.get("interval_h", 24))
     age = float(payload.get("age", 65))
-    wt = float(payload.get("weight_kg", 75))
+    weight = float(payload.get("weight_kg", 75))
     female = str(payload.get("sex", "male")).lower() == "female"
-    kegfr = _kinetic_gfr(series, interval, age, wt, female)
-    return {"kegfr_ml_min": kegfr, "change_point_prob": _bocpd_lite(series), "policy": POLICY_BANNER}
+    kegfr = _kinetic_gfr(series, interval, age, weight, female)
+    return {
+        "kegfr_ml_min": kegfr,
+        "change_point_prob": _bocpd_lite(series),
+        "policy": POLICY_BANNER,
+    }
 
 
 @app.post("/api/v1/modules/m4/ef-fusion")
 def module_m4(payload: dict):
-    meas = [(float(payload[k]), s) for k, s in (("ef_echo", 5.0), ("ef_pocus", 8.0), ("ef_cmr", 3.0)) if payload.get(k) is not None]
-    fused = _fuse_ef(meas)
+    measurements = [
+        (float(payload[key]), sd)
+        for key, sd in (
+            ("ef_echo", 5.0),
+            ("ef_pocus", 8.0),
+            ("ef_cmr", 3.0),
+        )
+        if payload.get(key) is not None
+    ]
+    fused = _fuse_ef(measurements)
     if not fused:
         raise HTTPException(400, "At least one EF measurement is required")
     return {"fused_ef": fused, "policy": POLICY_BANNER}
@@ -694,17 +937,24 @@ def module_m4(payload: dict):
 @app.get("/api/v1/advisor/recommendations")
 def recommendations(session_id: str):
     _sweep_sessions()
-    sess = SESSIONS.get(session_id)
-    if not sess:
-        raise HTTPException(404, "Session expired or erased")
-    return {"pseudonym": sess["pseudonym"], **sess["recommendations"]}
+    session = SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(404, "Session expired or erased (privacy TTL).")
+    return {
+        "pseudonym": session["pseudonym"],
+        **session["recommendations"],
+    }
 
 
 @app.post("/api/v1/advisor/feedback")
 def feedback(req: FeedbackRequest):
     p = min(max(req.p_pred, 0.01), 0.99)
-    resid = (req.outcome - p) / math.sqrt(p * (1.0 - p))
-    return {"cusum_residual": resid, "recalibration_triggered": False}
+    residual = (req.outcome - p) / math.sqrt(p * (1.0 - p))
+    alarm = ADVISOR.drift.update(residual)
+    return {
+        "cusum": ADVISOR.drift.status(),
+        "recalibration_triggered": alarm,
+    }
 
 
 @app.post("/api/v1/privacy/erase")
@@ -717,20 +967,26 @@ def erase(req: EraseRequest):
 async def event_stream():
     def generate():
         try:
-            r = _redis_conn()
+            r = get_redis()
         except Exception as exc:
-            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield "data: " + json.dumps({"error": str(exc)}) + "\n\n"
             return
+
         last_id = "$"
         while True:
             try:
-                messages = r.xread({"rezpharma:events": last_id}, block=5000, count=5)
-                if not messages:
+                msgs = r.xread(
+                    {"rezpharma:events": last_id},
+                    block=5000,
+                    count=5,
+                )
+                if not msgs:
                     yield ": keepalive\n\n"
                     continue
-                for _stream, entries in messages:
-                    for message_id, fields in entries:
-                        last_id = message_id
+
+                for _stream, entries in msgs:
+                    for mid, fields in entries:
+                        last_id = mid
                         payload = fields.get("payload") or json.dumps(fields)
                         yield "data: " + payload + "\n\n"
             except Exception as exc:
@@ -738,7 +994,15 @@ async def event_stream():
                 print("SSE_ERROR:", repr(exc))
                 time.sleep(2)
 
-    return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/v1/sim/tick")
@@ -746,16 +1010,23 @@ def sim_tick(key: str = "", x_sim_key: Optional[str] = Header(default=None)):
     supplied = x_sim_key or key
     if not SIM_KEY or supplied != SIM_KEY:
         raise HTTPException(403, "invalid sim key")
+
     try:
         r = _redis_conn()
-        pts = ["pt-001", "pt-002", "pt-003"]
-        regs = [["Warfarin", "Amiodarone"], ["Vancomycin", "Furosemide"], ["Tacrolimus", "Clarithromycin"]]
-        now = time.time()
         import random
+
+        points = ["pt-001", "pt-002", "pt-003"]
+        regimens = [
+            ["Warfarin", "Amiodarone"],
+            ["Vancomycin", "Furosemide"],
+            ["Tacrolimus", "Clarithromycin"],
+        ]
+        now = time.time()
         n = 12
+
         for i in range(n):
-            ev = {
-                "patient_id": random.choice(pts),
+            event = {
+                "patient_id": random.choice(points),
                 "timestamp": now - (n - i) * 3.0,
                 "event_type": "vitals_update",
                 "vitals": {
@@ -764,9 +1035,15 @@ def sim_tick(key: str = "", x_sim_key: Optional[str] = Header(default=None)):
                     "qtc": random.randint(400, 480),
                     "creatinine": round(random.uniform(0.8, 2.5), 1),
                 },
-                "active_drugs": random.choice(regs),
+                "active_drugs": random.choice(regimens),
             }
-            r.xadd("rezpharma:events", {"payload": json.dumps(ev)}, maxlen=1000, approximate=True)
+            r.xadd(
+                "rezpharma:events",
+                {"payload": json.dumps(event)},
+                maxlen=1000,
+                approximate=True,
+            )
+
         return {"ok": True, "pushed": n}
     except Exception as exc:
         print("SIM_TICK_ERROR:", repr(exc))
@@ -778,15 +1055,25 @@ def save_case(req: CaseRequest, authorization: Optional[str] = Header(default=No
     user = _require_user(authorization)
     try:
         conn = _db_conn()
-        cur = conn.cursor()
-        cur.execute(
-            "INSERT INTO cases(researcher_id,title,payload,result) VALUES(%s,%s,%s::jsonb,%s::jsonb) RETURNING id",
-            (int(user["id"]), req.title, json.dumps(req.payload), json.dumps(req.result)),
-        )
-        case_id = cur.fetchone()[0]
-        conn.commit()
-        cur.close()
-        conn.close()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO cases(researcher_id,title,payload,result)
+                    VALUES(%s,%s,%s::jsonb,%s::jsonb)
+                    RETURNING id
+                    """,
+                    (
+                        int(user["id"]),
+                        req.title,
+                        json.dumps(req.payload),
+                        json.dumps(req.result),
+                    ),
+                )
+                case_id = cur.fetchone()["id"]
+            conn.commit()
+        finally:
+            conn.close()
         return {"case_id": case_id}
     except Exception as exc:
         print("SAVE_CASE_ERROR:", repr(exc))
@@ -798,11 +1085,29 @@ def list_cases(authorization: Optional[str] = Header(default=None)):
     user = _require_user(authorization)
     try:
         conn = _db_conn()
-        cur = conn.cursor()
-        cur.execute("SELECT id,title,created_at FROM cases WHERE researcher_id=%s ORDER BY id DESC", (int(user["id"]),))
-        rows = cur.fetchall()
-        cur.close(); conn.close()
-        return [{"id": r[0], "title": r[1], "created_at": r[2].isoformat() if r[2] else None} for r in rows]
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id,title,created_at
+                    FROM cases
+                    WHERE researcher_id=%s
+                    ORDER BY id DESC
+                    """,
+                    (int(user["id"]),),
+                )
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+
+        return [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+            }
+            for row in rows
+        ]
     except Exception as exc:
         print("LIST_CASES_ERROR:", repr(exc))
         raise HTTPException(503, "Case database unavailable")
@@ -813,13 +1118,30 @@ def get_case(case_id: int, authorization: Optional[str] = Header(default=None)):
     user = _require_user(authorization)
     try:
         conn = _db_conn()
-        cur = conn.cursor()
-        cur.execute("SELECT id,title,payload,result,created_at FROM cases WHERE id=%s AND researcher_id=%s", (case_id, int(user["id"])))
-        row = cur.fetchone()
-        cur.close(); conn.close()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id,title,payload,result,created_at
+                    FROM cases
+                    WHERE id=%s AND researcher_id=%s
+                    """,
+                    (case_id, int(user["id"])),
+                )
+                row = cur.fetchone()
+        finally:
+            conn.close()
+
         if not row:
             raise HTTPException(404, "Case not found")
-        return {"id": row[0], "title": row[1], "payload": row[2], "result": row[3], "created_at": row[4].isoformat() if row[4] else None}
+
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "payload": row["payload"],
+            "result": row["result"],
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        }
     except HTTPException:
         raise
     except Exception as exc:
@@ -827,53 +1149,110 @@ def get_case(case_id: int, authorization: Optional[str] = Header(default=None)):
         raise HTTPException(503, "Case database unavailable")
 
 
-def _export_case(case_id: int, user_id: int) -> Tuple[str, Any]:
-    conn = _db_conn(); cur = conn.cursor()
-    cur.execute("SELECT id,title,payload,result FROM cases WHERE id=%s AND researcher_id=%s", (case_id, user_id))
-    row = cur.fetchone(); cur.close(); conn.close()
+def _export_case(case_id: int, user_id: int) -> Tuple[str, dict]:
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id,title,payload,result
+                FROM cases
+                WHERE id=%s AND researcher_id=%s
+                """,
+                (case_id, user_id),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+
     if not row:
         raise HTTPException(404, "Case not found")
-    return row[1], {"payload": row[2], "result": row[3]}
+
+    return row["title"], {
+        "payload": row["payload"],
+        "result": row["result"],
+    }
 
 
 @app.get("/api/v1/workspace/cases/{case_id}/export/json")
 def export_json(case_id: int, authorization: Optional[str] = Header(default=None)):
     user = _require_user(authorization)
     title, data = _export_case(case_id, int(user["id"]))
-    body = json.dumps({"case_id": case_id, "title": title, **data}, indent=2, default=str)
-    return Response(content=body, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="case_{case_id}.json"'})
+    body = json.dumps(
+        {"case_id": case_id, "title": title, **data},
+        indent=2,
+        default=str,
+    )
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="case_{case_id}.json"'
+        },
+    )
 
 
 @app.get("/api/v1/workspace/cases/{case_id}/export/csv")
 def export_csv(case_id: int, authorization: Optional[str] = Header(default=None)):
     user = _require_user(authorization)
     title, data = _export_case(case_id, int(user["id"]))
-    out = io.StringIO()
-    w = csv.writer(out)
-    w.writerow(["case_id", "title", "payload_json", "result_json"])
-    w.writerow([case_id, title, json.dumps(data["payload"], default=str), json.dumps(data["result"], default=str)])
-    return Response(content=out.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="case_{case_id}.csv"'})
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["case_id", "title", "payload_json", "result_json"])
+    writer.writerow([
+        case_id,
+        title,
+        json.dumps(data["payload"], default=str),
+        json.dumps(data["result"], default=str),
+    ])
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="case_{case_id}.csv"'
+        },
+    )
 
 
 @app.get("/api/v1/workspace/cases/{case_id}/export/pdf")
 def export_pdf(case_id: int, authorization: Optional[str] = Header(default=None)):
     user = _require_user(authorization)
     title, data = _export_case(case_id, int(user["id"]))
+
     try:
         from reportlab.lib.pagesizes import A4
         from reportlab.pdfgen import canvas
     except Exception:
         raise HTTPException(503, "PDF dependency unavailable")
-    buf = io.BytesIO(); c = canvas.Canvas(buf, pagesize=A4)
-    width, height = A4; y = height - 50
-    c.setFont("Helvetica-Bold", 16); c.drawString(50, y, "RezpharmaCDSS Case Report"); y -= 28
-    c.setFont("Helvetica", 11); c.drawString(50, y, f"Case #{case_id}: {title}"); y -= 25
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    y = height - 50
+    pdf.setFont("Helvetica-Bold", 16)
+    pdf.drawString(50, y, "RezpharmaCDSS Case Report")
+    y -= 28
+    pdf.setFont("Helvetica", 11)
+    pdf.drawString(50, y, f"Case #{case_id}: {title}")
+    y -= 25
+
     for line in json.dumps(data, indent=2, default=str).splitlines():
         if y < 50:
-            c.showPage(); y = height - 50
-        c.setFont("Courier", 8); c.drawString(50, y, line[:110]); y -= 10
-    c.save(); buf.seek(0)
-    return Response(content=buf.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="case_{case_id}.pdf"'})
+            pdf.showPage()
+            y = height - 50
+        pdf.setFont("Courier", 8)
+        pdf.drawString(50, y, line[:110])
+        y -= 10
+
+    pdf.save()
+    buffer.seek(0)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="case_{case_id}.pdf"'
+        },
+    )
 
 
 @app.post("/api/v1/admin/ingest")
@@ -881,23 +1260,71 @@ def ingest(batch: IngestBatch):
     ingest_secret = os.getenv("INGEST_SECRET", "").strip()
     if not ingest_secret or batch.secret != ingest_secret:
         raise HTTPException(403, "invalid ingest secret")
-    conn = _db_conn(); cur = conn.cursor()
-    if batch.wipe:
-        cur.execute("TRUNCATE TABLE ddi_interactions"); cur.execute("TRUNCATE TABLE drugs")
-    if batch.create_tables:
-        cur.execute("CREATE TABLE IF NOT EXISTS drugs (drug_id TEXT PRIMARY KEY, generic_name TEXT NOT NULL, qt_liability_mv REAL DEFAULT 0)")
-        cur.execute("CREATE TABLE IF NOT EXISTS ddi_interactions (perpetrator_drug_id TEXT NOT NULL, victim_drug_id TEXT NOT NULL, mechanism TEXT, severity TEXT, log_lr REAL DEFAULT 0)")
-    if batch.drugs:
-        from psycopg2.extras import execute_values
-        execute_values(cur, "INSERT INTO drugs(drug_id,generic_name,qt_liability_mv) VALUES %s ON CONFLICT (drug_id) DO NOTHING", batch.drugs)
-    if batch.ddis:
-        from psycopg2.extras import execute_values
-        execute_values(cur, "INSERT INTO ddi_interactions(perpetrator_drug_id,victim_drug_id,mechanism,severity,log_lr) VALUES %s", batch.ddis)
-    if batch.create_indexes:
-        cur.execute("CREATE INDEX IF NOT EXISTS ix_ddi_p ON ddi_interactions(perpetrator_drug_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS ix_ddi_v ON ddi_interactions(victim_drug_id)")
-    conn.commit()
-    cur.execute("SELECT COUNT(*) FROM ddi_interactions")
-    n = cur.fetchone()[0]
-    cur.close(); conn.close()
-    return {"ok": True, "ddi_count": n}
+
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            if batch.wipe:
+                cur.execute("TRUNCATE TABLE ddi_interactions")
+                cur.execute("TRUNCATE TABLE drugs")
+
+            if batch.create_tables:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS drugs (
+                        drug_id TEXT PRIMARY KEY,
+                        generic_name TEXT NOT NULL,
+                        qt_liability_mv REAL DEFAULT 0
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ddi_interactions (
+                        perpetrator_drug_id TEXT NOT NULL,
+                        victim_drug_id TEXT NOT NULL,
+                        mechanism TEXT,
+                        severity TEXT,
+                        log_lr REAL DEFAULT 0
+                    )
+                    """
+                )
+
+            if batch.drugs:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO drugs(drug_id,generic_name,qt_liability_mv)
+                    VALUES %s
+                    ON CONFLICT (drug_id) DO NOTHING
+                    """,
+                    batch.drugs,
+                )
+
+            if batch.ddis:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO ddi_interactions(
+                        perpetrator_drug_id,victim_drug_id,mechanism,severity,log_lr
+                    )
+                    VALUES %s
+                    """,
+                    batch.ddis,
+                )
+
+            if batch.create_indexes:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_ddi_p ON ddi_interactions(perpetrator_drug_id)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_ddi_v ON ddi_interactions(victim_drug_id)"
+                )
+
+            cur.execute("SELECT COUNT(*) AS count FROM ddi_interactions")
+            ddi_count = cur.fetchone()["count"]
+
+        conn.commit()
+        return {"ok": True, "ddi_count": ddi_count}
+    finally:
+        conn.close()
