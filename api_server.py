@@ -294,8 +294,18 @@ def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
     try:
         conn = _db_conn()
         cur = conn.cursor()
-        low = [n.strip().lower() for n in names if n.strip()]
-        cur.execute("SELECT drug_id, generic_name FROM drugs WHERE lower(generic_name) = ANY(%s)", (low,))
+        clean = [n.strip() for n in names if n.strip()]
+        low = [n.lower() for n in clean]
+
+        cur.execute(
+            """
+            SELECT drug_id, generic_name
+            FROM drugs
+            WHERE lower(generic_name) = ANY(%s)
+               OR drug_id = ANY(%s)
+            """,
+            (low, clean),
+        )
         rows = cur.fetchall()
         ids = [r["drug_id"] for r in rows]
         name_by_id = {r["drug_id"]: r["generic_name"] for r in rows}
