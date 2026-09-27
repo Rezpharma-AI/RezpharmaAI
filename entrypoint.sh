@@ -1,19 +1,18 @@
 #!/bin/bash
 set -e
 
-mkdir -p /app/database
+mkdir -p database
 
-# If the database is missing, download the ZIP and extract it
-if [ ! -f /app/database/rezpharma.db ] && [ -n "$DB_DOWNLOAD_URL" ]; then
-    echo "⚠️ Database not found. Downloading zip archive..."
-    wget -q --show-progress -O /app/database/rezpharma.zip "$DB_DOWNLOAD_URL"
-    
-    echo "📦 Extracting database..."
-    python -c "import zipfile; zipfile.ZipFile('/app/database/rezpharma.zip').extractall('/app/database/')"
-    
-    # Clean up the zip to save space
-    rm /app/database/rezpharma.zip
-    echo "✅ Database extracted and ready."
+if [ ! -f database/rezpharma.db ]; then
+    echo "DB not found. Downloading from release..."
+    wget -q -O database/rezpharma.zip "$DB_DOWNLOAD_URL"
+    echo "Extracting..."
+    unzip -q database/rezpharma.zip -d database/
+    rm -f database/rezpharma.zip
+    echo "DB ready."
+else
+    echo "DB already present on volume."
 fi
 
-exec "$@"
+echo "Starting uvicorn on port ${PORT:-8000}"
+exec uvicorn api_server:app --host 0.0.0.0 --port "${PORT:-8000}"

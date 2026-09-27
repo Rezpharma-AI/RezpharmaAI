@@ -36,8 +36,13 @@ from database import connect_db
 from redis_client import get_redis
 
 APP_VERSION = "5.0.0"
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-DB_CONFIGURED = bool(DATABASE_URL or os.getenv("PGHOST", "").strip())
+import sqlite3
+
+DB_PATH = "database/rezpharma.db"
+DB_CONFIGURED = True
+
+def get_db():
+    return sqlite3.connect(DB_PATH)
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
 SIM_KEY = os.getenv("SIM_KEY", "").strip()
@@ -154,6 +159,11 @@ class IngestBatch(BaseModel):
     ddis: List[List[Any]] = Field(default_factory=list)
 
 
+class ADRRequest(BaseModel):
+    drugs: List[str] = Field(..., min_length=1, max_length=40)
+    limit_per_drug: int = Field(default=250, ge=1, le=500)
+
+
 QT_LIABILITY = {
     "amiodarone": 12,
     "clarithromycin": 8,
@@ -199,8 +209,7 @@ def _norm_preserve_drugbank(name: str) -> str:
 
 
 def _db_conn():
-    if not DB_CONFIGURED:
-        raise RuntimeError("DATABASE_URL is not configured")
+    from database import connect_db
     return connect_db()
 
 
@@ -218,13 +227,15 @@ def _db_ok() -> bool:
     try:
         conn = _db_conn()
         try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
         finally:
             conn.close()
         return True
-    except Exception:
+    except Exception as exc:
+        print("DB_HEALTH_ERROR:", repr(exc))
         return False
 
 
@@ -236,33 +247,23 @@ def _redis_ok() -> bool:
 
 
 def init_db() -> None:
-    if not DB_CONFIGURED:
-        print("DB STARTUP: DATABASE_URL/PGHOST not configured")
-        return
+    print("SQLite mode: using existing rezpharma.db")
 
     conn = _db_conn()
+
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS researchers (
-                    id SERIAL PRIMARY KEY,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT NOW()
-                );
-                CREATE TABLE IF NOT EXISTS cases (
-                    id SERIAL PRIMARY KEY,
-                    researcher_id INT NOT NULL REFERENCES researchers(id) ON DELETE CASCADE,
-                    title TEXT NOT NULL,
-                    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    result JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    created_at TIMESTAMP DEFAULT NOW()
-                );
-                """
-            )
+        cur = conn.cursor()
+
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS researchers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL
+        )
+        """)
+
         conn.commit()
-        print("DB OK at startup")
+
     finally:
         conn.close()
 
@@ -336,6 +337,107 @@ def _require_user(authorization: Optional[str]) -> dict:
         raise HTTPException(401, "Invalid token")
 
 
+    clean = [str(n).strip() for n in names if str(n).strip()]
+    if not clean:
+        return [], []
+
+    # FIX: Resolve synonyms BEFORE querying the database
+    resolved_names = [_norm_preserve_drugbank(n) for n in clean]
+
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            lows = [n.lower() for n in resolved_names]
+            ids = [n.upper() if n.upper().startswith("DB") and n[2:].isdigit() else n for n in resolved_names]
+            p0 = ','.join(['?'] * len(lows))
+            p1 = ','.join(['?'] * len(ids))
+            cur.execute(
+                f"""
+                SELECT drug_id, generic_name
+                FROM drugs
+                WHERE lower(generic_name) IN ({p0})
+                   OR upper(drug_id) IN ({p1})
+                ORDER BY generic_name
+                """,
+                lows + ids,
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    by_input = {}
+    for row in rows:
+        by_input[row["drug_id"].lower()] = row
+        by_input[row["generic_name"].lower()] = row
+
+    resolved, unresolved = [], []
+    seen = set()
+    for original in clean:
+        row = by_input.get(original.lower())
+        if not row:
+            normalized = _norm_preserve_drugbank(original)
+            row = by_input.get(normalized.lower())
+        if not row:
+            unresolved.append(original)
+            continue
+        if row["drug_id"] not in seen:
+            resolved.append({
+                "input": original,
+                "drug_id": row["drug_id"],
+                "generic_name": row["generic_name"],
+            })
+            seen.add(row["drug_id"])
+    return resolved, unresolved
+
+
+def _m2_joint_map(dose_mg: float, observations: List[Tuple[float, float]], cl_pop: float, v_pop: float) -> dict:
+    """Compute the same MAP grid used by M2, retaining both CL and V estimates."""
+    best = -math.inf
+    best_cl = cl_pop
+    best_v = v_pop
+    cl_grid: List[Tuple[float, float]] = []
+    v_grid: List[Tuple[float, float]] = []
+
+    for i in range(61):
+        cl = cl_pop * math.exp(-1.2 + 2.4 * i / 60.0)
+        for j in range(41):
+            v = v_pop * math.exp(-0.8 + 1.6 * j / 40.0)
+            ke = cl / max(v, 1e-9)
+            ll = -0.5 * (math.log(cl / cl_pop) / 0.3) ** 2
+            ll += -0.5 * (math.log(v / v_pop) / 0.25) ** 2
+            for t, concentration in observations:
+                if concentration <= 0:
+                    continue
+                cp = (dose_mg / v) * math.exp(-ke * t)
+                ll += -0.5 * ((concentration - cp) / (0.15 * concentration)) ** 2
+            cl_grid.append((cl, ll))
+            v_grid.append((v, ll))
+            if ll > best:
+                best = ll
+                best_cl = cl
+                best_v = v
+
+    cl_weights = [math.exp(ll - best) for _, ll in cl_grid]
+    v_weights = [math.exp(ll - best) for _, ll in v_grid]
+    cl_particles = ParticleSet(
+        samples=tuple(x for x, _ in cl_grid),
+        weights=tuple(cl_weights),
+    )
+    v_particles = ParticleSet(
+        samples=tuple(x for x, _ in v_grid),
+        weights=tuple(v_weights),
+    )
+    cl_m = cl_particles.moments()
+    v_m = v_particles.moments()
+    return {
+        "map_cl_l_h": best_cl,
+        "map_v_l": best_v,
+        "cl_posterior": {"mu": cl_m.mu, "sigma": cl_m.sigma},
+        "v_posterior": {"mu": v_m.mu, "sigma": v_m.sigma},
+        "half_life_h": math.log(2.0) * best_v / max(best_cl, 1e-9),
+    }
+
+
 def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
     if not DB_CONFIGURED:
         return None
@@ -349,14 +451,17 @@ def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
         try:
             with conn.cursor() as cur:
                 low = [n.lower() for n in clean]
+                ids_list = [n.upper() if n.upper().startswith("DB") and n[2:].isdigit() else n for n in clean]
+                p0 = ','.join(['?'] * len(low))
+                p1 = ','.join(['?'] * len(ids_list))
                 cur.execute(
-                    """
+                    f"""
                     SELECT drug_id, generic_name
                     FROM drugs
-                    WHERE lower(generic_name) = ANY(%s)
-                       OR drug_id = ANY(%s)
+                    WHERE lower(generic_name) IN ({p0})
+                       OR drug_id IN ({p1})
                     """,
-                    (low, [n.upper() if n.upper().startswith("DB") and n[2:].isdigit() else n for n in clean]),
+                    low + ids_list,
                 )
                 rows = cur.fetchall()
                 ids = [r["drug_id"] for r in rows]
@@ -364,15 +469,17 @@ def _screen_ddis(names: List[str]) -> Optional[List[dict]]:
 
                 hits: List[dict] = []
                 if len(ids) >= 2:
+                    p0 = ','.join(['?'] * len(ids))
+                    p1 = ','.join(['?'] * len(ids))
                     cur.execute(
-                        """
+                        f"""
                         SELECT perpetrator_drug_id, victim_drug_id, mechanism, severity, log_lr
                         FROM ddi_interactions
-                        WHERE perpetrator_drug_id = ANY(%s)
-                          AND victim_drug_id = ANY(%s)
+                        WHERE perpetrator_drug_id IN ({p0})
+                          AND victim_drug_id IN ({p1})
                         LIMIT 50
                         """,
-                        (ids, ids),
+                        ids + ids,
                     )
                     for row in cur.fetchall():
                         p = row["perpetrator_drug_id"]
@@ -507,17 +614,17 @@ def _drug_search(q: str, limit: int) -> List[dict]:
                 """
                 SELECT drug_id, generic_name
                 FROM drugs
-                WHERE lower(generic_name) LIKE %s
-                   OR lower(drug_id) LIKE %s
+                WHERE lower(generic_name) LIKE ?
+                   OR lower(drug_id) LIKE ?
                 ORDER BY
                     CASE
-                        WHEN lower(generic_name) = %s THEN 0
-                        WHEN lower(generic_name) LIKE %s THEN 1
-                        WHEN upper(drug_id) LIKE %s THEN 2
+                        WHEN lower(generic_name) = ? THEN 0
+                        WHEN lower(generic_name) LIKE ? THEN 1
+                        WHEN upper(drug_id) LIKE ? THEN 2
                         ELSE 3
                     END,
                     generic_name
-                LIMIT %s
+                LIMIT ?
                 """,
                 (contains, contains, ql, prefix, id_contains, limit),
             )
@@ -549,31 +656,13 @@ def health():
     payload = {
         "status": "ok" if db and rd else "degraded",
         "version": APP_VERSION,
-        "kb": "postgres" if db else "offline",
+        "kb": "sqlite" if db else "offline",
         "redis": "ok" if rd else "offline",
         "drugs_table": db,
     }
     return JSONResponse(status_code=200 if db and rd else 503, content=payload)
 
-@app.get("/api/v1/kb/stats")
-def kb_stats():
-    conn = _db_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM drugs")
-            drug_count = int(cur.fetchone()["n"])
 
-            cur.execute("SELECT COUNT(*) AS n FROM ddi_interactions")
-            ddi_count = int(cur.fetchone()["n"])
-
-        return {
-            "drugs": drug_count,
-            "ddi_interactions": ddi_count,
-            "adverse_drug_reactions": None,
-            "source": "railway_postgres",
-        }
-    finally:
-        conn.close()
 @app.get("/policy")
 def policy():
     return {
@@ -593,7 +682,7 @@ def drug_search(q: str = "", limit: int = 8):
 
     if len(q) < 2:
         return []
-    if not DB_CONFIGURED:
+    if not os.path.exists(DB_PATH):
         raise HTTPException(503, "Drug knowledge base unavailable")
 
     try:
@@ -610,14 +699,14 @@ def register(req: AuthRequest):
         try:
             with conn.cursor() as cur:
                 email = str(req.email).lower()
-                cur.execute("SELECT id FROM researchers WHERE email=%s", (email,))
+                cur.execute("SELECT id FROM researchers WHERE email=?", (email,))
                 if cur.fetchone():
                     raise HTTPException(400, "Email already registered")
                 cur.execute(
-                    "INSERT INTO researchers(email, password_hash) VALUES(%s,%s) RETURNING id",
+                    "INSERT INTO researchers(email, password_hash) VALUES(?,?)",
                     (email, pwd_context.hash(req.password)),
                 )
-                user_id = cur.fetchone()["id"]
+                user_id = cur.lastrowid
             conn.commit()
         finally:
             conn.close()
@@ -636,7 +725,7 @@ def login(req: AuthRequest):
         try:
             with conn.cursor() as cur:
                 email = str(req.email).lower()
-                cur.execute("SELECT id, password_hash FROM researchers WHERE email=%s", (email,))
+                cur.execute("SELECT id, password_hash FROM researchers WHERE email=?", (email,))
                 row = cur.fetchone()
         finally:
             conn.close()
@@ -920,6 +1009,166 @@ def analyze(req: PatientRegimen):
     return _analyze(req)
 
 
+@app.post("/api/v1/modules/m2/pkpd")
+def module_m2(payload: TDM):
+    """Standalone Bayesian PK/PD engine; uses the same M2 model as the integrated analysis."""
+    if payload.level1 is None:
+        raise HTTPException(400, "level1 is required for standalone M2 analysis")
+    if payload.level1 <= 0:
+        raise HTTPException(400, "level1 must be greater than zero")
+    if payload.level2 is not None and payload.level2 <= 0:
+        raise HTTPException(400, "level2 must be greater than zero when provided")
+
+    observations = [(payload.t1_h, payload.level1)]
+    if payload.level2 is not None:
+        observations.append((payload.t2_h, payload.level2))
+
+    drug_name = payload.drug.strip()
+    lookup = _norm_preserve_drugbank(drug_name).lower()
+    pk_key = next((key for key in PK_PRIORS if key in lookup), None)
+    resolved_name = _norm_preserve_drugbank(drug_name)
+
+    # Prefer a live PostgreSQL generic name when a DrugBank ID is supplied.
+    if drug_name.upper().startswith("DB") and drug_name[2:].isdigit() and DB_CONFIGURED:
+        try:
+            resolved, _ = _resolve_drug_rows([drug_name])
+            if resolved:
+                resolved_name = resolved[0]["generic_name"]
+                pk_key = next((key for key in PK_PRIORS if key in resolved_name.lower()), pk_key)
+        except Exception as exc:
+            print("M2_DRUG_RESOLVE_ERROR:", repr(exc))
+
+    priors = PK_PRIORS.get(pk_key, {"cl": 5.0, "v": 50.0})
+    estimate = _m2_joint_map(payload.dose_mg, observations, priors["cl"], priors["v"])
+    return {
+        "module": "M2_PKPD",
+        "live": True,
+        "drug_input": drug_name,
+        "drug_resolved": resolved_name,
+        "prior": {"cl_l_h": priors["cl"], "v_l": priors["v"]},
+        "observations": [
+            {"time_h": t, "concentration": c} for t, c in observations
+        ],
+        "posterior": estimate,
+        "provenance": "M2 Bayesian MAP grid over clearance and volume with configured population priors",
+        "policy": POLICY_BANNER,
+    }
+
+
+@app.post("/api/v1/modules/adr/analyze", response_model=dict, summary="Module Adr", description="Standalone ADR/side-effect association engine backed by SQLite.")
+def module_adr(req: ADRRequest):
+    """Standalone ADR/side-effect association engine. SQLite backend."""
+    try:
+        # 1. Resolve synonyms manually inline to avoid NameError
+        clean_names = []
+        for n in req.drugs:
+            val = str(n or "").strip()
+            low = val.lower()
+            resolved = SYNONYMS.get(low, val.title())
+            clean_names.append(resolved)
+            
+        if not clean_names:
+            return {"module": "ADR", "associations": [], "live": True, "policy": POLICY_BANNER}
+
+        # 2. Query DB for actual DrugBank IDs
+        conn = _db_conn()
+        try:
+            with conn.cursor() as cur:
+                lows = [n.lower() for n in clean_names]
+                ids = [n.upper() if n.upper().startswith("DB") and n[2:].isdigit() else n for n in clean_names]
+                
+                p0 = ','.join(['?'] * len(lows))
+                p1 = ','.join(['?'] * len(ids))
+                
+                cur.execute(
+                    f"""
+                    SELECT drug_id, generic_name
+                    FROM drugs
+                    WHERE lower(generic_name) IN ({p0})
+                       OR upper(drug_id) IN ({p1})
+                    """,
+                    lows + ids,
+                )
+                rows = cur.fetchall()
+                
+                if not rows:
+                     return {
+                        "module": "ADR", 
+                        "drugs_analyzed": req.drugs,
+                        "resolved_drugs": [],
+                        "associations": [], 
+                        "associations_found": 0, 
+                        "live": True,
+                        "policy": POLICY_BANNER
+                    }
+                
+                drug_ids = [r["drug_id"] for r in rows]
+                resolved_names = list(set([r["generic_name"] for r in rows]))
+                
+                # 3. Query ADRs using the resolved IDs
+                p_adr = ','.join(['?'] * len(drug_ids))
+                adr_query = f"""
+                    SELECT 
+                        d.generic_name, 
+                        se.name AS side_effect
+                    FROM drug_side_effects dse
+                    JOIN drugs d ON d.drug_id = dse.drug_id
+                    JOIN side_effects se ON se.side_effect_id = dse.side_effect_id
+                    WHERE dse.drug_id IN ({p_adr})
+                    LIMIT ?
+                """
+                
+                limit = req.limit_per_drug * len(drug_ids)
+                cur.execute(adr_query, drug_ids + [limit])
+                adr_rows = cur.fetchall()
+                
+        finally:
+            conn.close()
+            
+        associations = [
+            {"drug": row[0], "side_effect": row[1]} 
+            for row in adr_rows
+        ]
+            
+        return {
+            "module": "ADR",
+            "drugs_analyzed": req.drugs,
+            "resolved_drugs": resolved_names,
+            "associations": associations,
+            "associations_found": len(associations),
+            "live": True,
+            "policy": POLICY_BANNER
+        }
+
+    except Exception as exc:
+        import traceback
+        err = traceback.format_exc()
+        print("ADR_ANALYZE_ERROR:", err)
+        # Keep exposing the error just in case!
+        return {"status": "error", "message": str(exc), "trace": err}
+
+
+@app.get("/api/v1/kb/stats")
+def kb_stats():
+    """Live knowledge-base counts for the public dashboard."""
+    if not DB_CONFIGURED:
+        raise HTTPException(503, "Knowledge base unavailable")
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            counts = {}
+            for key, table in (("drugs", "drugs"), ("ddi_interactions", "ddi_interactions"), ("side_effects", "side_effects"), ("drug_side_effects", "drug_side_effects")):
+                cur.execute(f"SELECT COUNT(*) AS n FROM {table}")
+                counts[key] = int(cur.fetchone()["n"])
+            cur.execute("SELECT COUNT(DISTINCT side_effect_id) AS n FROM drug_side_effects")
+            counts["linked_side_effects"] = int(cur.fetchone()["n"])
+            cur.execute("SELECT COUNT(DISTINCT drug_id) AS n FROM drug_side_effects")
+            counts["drugs_with_side_effects"] = int(cur.fetchone()["n"])
+        return {"module": "KB_STATS", "live": True, **counts, "policy": POLICY_BANNER}
+    finally:
+        conn.close()
+
+
 @app.post("/api/v1/modules/m3/kinetic-gfr")
 def module_m3(payload: dict):
     series = [float(x) for x in payload.get("scr_series", [])]
@@ -1078,8 +1327,7 @@ def save_case(req: CaseRequest, authorization: Optional[str] = Header(default=No
                 cur.execute(
                     """
                     INSERT INTO cases(researcher_id,title,payload,result)
-                    VALUES(%s,%s,%s::jsonb,%s::jsonb)
-                    RETURNING id
+                    VALUES(?,?,?,?)
                     """,
                     (
                         int(user["id"]),
@@ -1088,7 +1336,7 @@ def save_case(req: CaseRequest, authorization: Optional[str] = Header(default=No
                         json.dumps(req.result),
                     ),
                 )
-                case_id = cur.fetchone()["id"]
+                case_id = cur.lastrowid
             conn.commit()
         finally:
             conn.close()
@@ -1109,7 +1357,7 @@ def list_cases(authorization: Optional[str] = Header(default=None)):
                     """
                     SELECT id,title,created_at
                     FROM cases
-                    WHERE researcher_id=%s
+                    WHERE researcher_id=?
                     ORDER BY id DESC
                     """,
                     (int(user["id"]),),
@@ -1142,7 +1390,7 @@ def get_case(case_id: int, authorization: Optional[str] = Header(default=None)):
                     """
                     SELECT id,title,payload,result,created_at
                     FROM cases
-                    WHERE id=%s AND researcher_id=%s
+                    WHERE id=? AND researcher_id=?
                     """,
                     (case_id, int(user["id"])),
                 )
@@ -1175,7 +1423,7 @@ def _export_case(case_id: int, user_id: int) -> Tuple[str, dict]:
                 """
                 SELECT id,title,payload,result
                 FROM cases
-                WHERE id=%s AND researcher_id=%s
+                WHERE id=? AND researcher_id=?
                 """,
                 (case_id, user_id),
             )
@@ -1313,7 +1561,7 @@ def ingest(batch: IngestBatch):
                     cur,
                     """
                     INSERT INTO drugs(drug_id,generic_name,qt_liability_mv)
-                    VALUES %s
+                    VALUES ?
                     ON CONFLICT (drug_id) DO NOTHING
                     """,
                     batch.drugs,
@@ -1326,7 +1574,7 @@ def ingest(batch: IngestBatch):
                     INSERT INTO ddi_interactions(
                         perpetrator_drug_id,victim_drug_id,mechanism,severity,log_lr
                     )
-                    VALUES %s
+                    VALUES ?
                     """,
                     batch.ddis,
                 )

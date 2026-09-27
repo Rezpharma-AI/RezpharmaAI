@@ -36,3 +36,5 @@ url.txt
 build_v4.py 
 rezpharma_env/ 
 .venv/ 
+database/*.db 
+database/*.zip 
