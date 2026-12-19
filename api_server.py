@@ -1823,12 +1823,24 @@ def export_pdf(case_id: int, authorization: Optional[str] = Header(default=None)
 
 
 @app.post("/api/v1/admin/ingest")
-def ingest(batch: IngestBatch, x_ingest_secret: Optional[str] = Header(default=None)):
+def ingest(batch: IngestBatch,
+           x_ingest_secret: Optional[str] = Header(default=None),
+           x_confirm_wipe: Optional[str] = Header(default=None)):
+    # The admin endpoint is closed unless ENABLE_ADMIN_INGEST=1 is set for a load window.
+    # Closed it looks like a missing route, so the public internet learns nothing.
+    if os.getenv("ENABLE_ADMIN_INGEST", "").strip() != "1":
+        raise HTTPException(404, "Not Found")
     # Header only: the secret must not travel in the request body.
     ingest_secret = os.getenv("INGEST_SECRET", "").strip()
-    if (not ingest_secret or not x_ingest_secret
+    if len(ingest_secret) < 32:
+        raise HTTPException(503, "INGEST_SECRET must be at least 32 characters")
+    if (not x_ingest_secret
             or not hmac.compare_digest(x_ingest_secret.encode(), ingest_secret.encode())):
+        print("[admin] rejected ingest attempt (see access log for the hashed IP)")
         raise HTTPException(403, "invalid ingest secret")
+    if batch.wipe and x_confirm_wipe != "truncate-drugs":
+        raise HTTPException(400, "wipe requires header X-Confirm-Wipe: truncate-drugs")
+    print(f"[admin] ingest accepted wipe={batch.wipe} drugs={len(batch.drugs)} ddis={len(batch.ddis)}")
 
     conn = _db_conn()
     try:
