@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import io
 import json
 import math
 import os
 import secrets
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,7 +48,15 @@ PSEUDONYM_SALT = os.getenv("PSEUDONYM_SALT", "rezpharma-ephemeral-salt-v5")
 SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "900"))
 ALGORITHM = "HS256"
 
-app = FastAPI(title="RezpharmaCDSS Cloud API", version=APP_VERSION)
+# Interactive docs and the OpenAPI schema are off unless ENABLE_API_DOCS=1 (dev only).
+_DOCS_ON = os.getenv("ENABLE_API_DOCS", "").strip() == "1"
+app = FastAPI(
+    title="RezpharmaCDSS Cloud API",
+    version=APP_VERSION,
+    docs_url="/docs" if _DOCS_ON else None,
+    redoc_url="/redoc" if _DOCS_ON else None,
+    openapi_url="/openapi.json" if _DOCS_ON else None,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -147,7 +158,6 @@ class CaseRequest(BaseModel):
 
 class IngestBatch(BaseModel):
     wipe: bool = False
-    secret: str
     create_tables: bool = False
     create_indexes: bool = False
     drugs: List[List[Any]] = Field(default_factory=list)
@@ -1563,9 +1573,9 @@ async def event_stream():
 
 
 @app.get("/api/v1/sim/tick")
-def sim_tick(key: str = "", x_sim_key: Optional[str] = Header(default=None)):
-    supplied = x_sim_key or key
-    if not SIM_KEY or supplied != SIM_KEY:
+def sim_tick(x_sim_key: Optional[str] = Header(default=None)):
+    # Header only: a key in the query string ends up in access logs and browser history.
+    if not SIM_KEY or not x_sim_key or not hmac.compare_digest(x_sim_key.encode(), SIM_KEY.encode()):
         raise HTTPException(403, "invalid sim key")
 
     try:
@@ -1813,9 +1823,11 @@ def export_pdf(case_id: int, authorization: Optional[str] = Header(default=None)
 
 
 @app.post("/api/v1/admin/ingest")
-def ingest(batch: IngestBatch):
+def ingest(batch: IngestBatch, x_ingest_secret: Optional[str] = Header(default=None)):
+    # Header only: the secret must not travel in the request body.
     ingest_secret = os.getenv("INGEST_SECRET", "").strip()
-    if not ingest_secret or batch.secret != ingest_secret:
+    if (not ingest_secret or not x_ingest_secret
+            or not hmac.compare_digest(x_ingest_secret.encode(), ingest_secret.encode())):
         raise HTTPException(403, "invalid ingest secret")
 
     conn = _db_conn()
@@ -1885,3 +1897,48 @@ def ingest(batch: IngestBatch):
         return {"ok": True, "ddi_count": ddi_count}
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Bodytwin research models (private service, synthetic-data validation only)
+# ---------------------------------------------------------------------------
+BODYTWIN_URL = os.getenv("BODYTWIN_URL", "").strip().rstrip("/")
+BODYTWIN_API_KEY = os.getenv("BODYTWIN_API_KEY", "").strip()
+_BODYTWIN_TASKS = {"hba1c-loss-of-control", "bp-control"}
+
+
+class BodytwinRequest(BaseModel):
+    model: Optional[str] = None
+    features: Dict[str, Optional[float]]
+
+
+def _bodytwin_call(task: str, body: BodytwinRequest) -> dict:
+    if not BODYTWIN_URL or not BODYTWIN_API_KEY:
+        raise HTTPException(503, "Bodytwin research models are not configured")
+    req = urllib.request.Request(
+        f"{BODYTWIN_URL}/v1/predict/{task}",
+        data=json.dumps(body.model_dump(exclude_none=True)).encode(),
+        headers={"Content-Type": "application/json", "X-API-Key": BODYTWIN_API_KEY},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            out = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 422:
+            raise HTTPException(422, "Bodytwin rejected the features")
+        raise HTTPException(502, "Bodytwin service error")
+    except Exception:
+        raise HTTPException(502, "Bodytwin service unreachable")
+    out["research_only"] = True
+    out["notice"] = "Research output from a model validated on synthetic data only. Not for clinical use."
+    return out
+
+
+@app.post("/api/v1/research/bodytwin/{task}")
+def bodytwin_predict(task: str, body: BodytwinRequest,
+                     authorization: Optional[str] = Header(default=None)):
+    _require_user(authorization)
+    if task not in _BODYTWIN_TASKS:
+        raise HTTPException(404, "unknown task")
+    return _bodytwin_call(task, body)
