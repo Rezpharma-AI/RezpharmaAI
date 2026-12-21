@@ -76,15 +76,17 @@ ADVISOR = DecisionTheoreticAdvisor(max_alerts=3, drift_monitor=CUSUMDriftMonitor
 
 
 class Labs(BaseModel):
-    potassium: Optional[float] = None
-    baseline_qtc: float = 440.0
+    # A missing lab stays None: it is reported as "not assessed", never replaced by a
+    # normal-looking default (that would silently score a patient as low risk).
+    potassium: Optional[float] = Field(default=None, ge=1.0, le=9.0)
+    baseline_qtc: Optional[float] = Field(default=None, ge=250.0, le=800.0)
     scr_series: List[float] = Field(default_factory=list)
     scr_interval_h: float = 24.0
-    albumin: float = 3.8
-    bilirubin: float = 0.8
-    inr: float = 1.0
-    ascites: int = 1
-    encephalopathy: int = 1
+    albumin: Optional[float] = Field(default=None, ge=0.5, le=7.0)
+    bilirubin: Optional[float] = Field(default=None, ge=0.0, le=60.0)
+    inr: Optional[float] = Field(default=None, ge=0.5, le=15.0)
+    ascites: Optional[int] = Field(default=None, ge=1, le=3)  # Child-Pugh points
+    encephalopathy: Optional[int] = Field(default=None, ge=1, le=3)  # Child-Pugh points
 
 
 class Imaging(BaseModel):
@@ -134,6 +136,21 @@ class PatientRegimen(BaseModel):
 class AuthRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8, max_length=128)
+
+
+class RegisterRequest(AuthRequest):
+    invite_code: Optional[str] = Field(default=None, max_length=128)
+
+
+def _check_invite(code: Optional[str]) -> None:
+    # Sign-up is by invitation: closed unless SIGNUP_INVITE_CODE is set, and then the
+    # caller must send that exact code. Read per request so a variable change applies
+    # on the next deploy without code changes.
+    expected = os.getenv("SIGNUP_INVITE_CODE", "").strip()
+    if not expected:
+        raise HTTPException(403, "Sign-up is by invitation only")
+    if not code or not hmac.compare_digest(code.strip().encode(), expected.encode()):
+        raise HTTPException(403, "Invalid invite code")
 
 
 class LegacyScreenRequest(BaseModel):
@@ -454,6 +471,14 @@ def _child_pugh(alb: float, bili: float, inr: float, asc: int, enc: int) -> Tupl
         + int(enc)
     )
     return score, "A" if score <= 6 else ("B" if score <= 9 else "C")
+
+
+def _child_pugh_from_labs(labs: "Labs") -> Optional[Tuple[int, str]]:
+    """Child-Pugh only when all five components were supplied; otherwise None."""
+    parts = (labs.albumin, labs.bilirubin, labs.inr, labs.ascites, labs.encephalopathy)
+    if any(v is None for v in parts):
+        return None
+    return _child_pugh(*parts)
 
 
 def _fuse_ef(meas: List[Tuple[float, float]]) -> Optional[dict]:
@@ -1150,7 +1175,8 @@ def drug_search(q: str = "", limit: int = 8):
 
 
 @app.post("/api/v1/auth/register")
-def register(req: AuthRequest):
+def register(req: RegisterRequest):
+    _check_invite(req.invite_code)
     try:
         conn = _db_conn()
         try:
@@ -1280,20 +1306,22 @@ def _analyze(req: PatientRegimen) -> dict:
             "recommended_action": "Review the interacting regimen.",
         })
 
-    k_val = req.labs.potassium if req.labs.potassium is not None else 4.2
-    bb.add_evidence(
-        Evidence("m3:k", "M3_LABS", NormalPosterior(k_val, 0.15), "serum potassium covariate")
-    )
+    if req.labs.potassium is not None:
+        bb.add_evidence(
+            Evidence("m3:k", "M3_LABS", NormalPosterior(req.labs.potassium, 0.15),
+                     "serum potassium covariate")
+        )
+    else:
+        log.append("M3 · potassium not provided: not assessed")
 
-    cp_score, cp_cls = _child_pugh(
-        req.labs.albumin,
-        req.labs.bilirubin,
-        req.labs.inr,
-        req.labs.ascites,
-        req.labs.encephalopathy,
-    )
-    log.append(f"M3 · Child-Pugh {cp_cls} (score {cp_score})")
-    if cp_cls != "A":
+    cp = _child_pugh_from_labs(req.labs)
+    if cp is None:
+        cp_score, cp_cls = None, None
+        log.append("M3 · Child-Pugh not assessed (needs albumin, bilirubin, INR, ascites, encephalopathy)")
+    else:
+        cp_score, cp_cls = cp
+        log.append(f"M3 · Child-Pugh {cp_cls} (score {cp_score})")
+    if cp_cls is not None and cp_cls != "A":
         p_harm = posterior_from_log_lr(2.2 if cp_cls == "C" else 1.4)
         raw_alerts.append({
             "harm_proposition": f"Hepatic impairment (Child-Pugh {cp_cls})",
@@ -1404,22 +1432,40 @@ def _analyze(req: PatientRegimen) -> dict:
             )
             egfr_post = fused
 
-    k_post = bb.posterior("m3:k") or NormalPosterior(k_val, 0.15)
+    k_post = bb.posterior("m3:k")
     liab = sum(
         QT_LIABILITY.get(d.lower(), 0)
         for d in drugs
         if not (d.upper().startswith("DB") and d[2:].isdigit())
     )
-    if liab > 0:
-        potassium_penalty = (
-            22.0
-            if k_post.mu < 3.5
-            else 8.0
-            if k_post.mu < 3.8
-            else 5.0
-            if k_post.mu > 5.2
-            else 0.0
-        )
+    if liab > 0 and req.labs.baseline_qtc is None:
+        # No baseline QTc: the risk cannot be quantified. Say so instead of assuming 440 ms.
+        log.append("M4·M1 · QT-prolonging drug(s) present but baseline QTc not provided: not assessed")
+        raw_alerts.append({
+            "harm_proposition": "QT risk not assessed (baseline QTc missing)",
+            "mechanism": "QT-prolonging drug(s) on the regimen; no baseline QTc supplied",
+            "p_harm": 0.10,
+            "severity": "moderate",
+            "net_benefit": 0.10 * 25.0,
+            "attention_cost": 1.0,
+            "provenance_refs": ["m1:qt"],
+            "recommended_action": "Obtain a baseline ECG (QTc) and potassium before continuing.",
+        })
+    elif liab > 0:
+        potassium_penalty = 0.0
+        if k_post is not None:
+            potassium_penalty = (
+                22.0
+                if k_post.mu < 3.5
+                else 8.0
+                if k_post.mu < 3.8
+                else 5.0
+                if k_post.mu > 5.2
+                else 0.0
+            )
+        else:
+            log.append("M4·M1 · potassium not provided: no potassium adjustment applied")
+        k_txt = f"{k_post.mu:.1f}" if k_post is not None else "n/a"
         effective_qtc = req.labs.baseline_qtc + liab + potassium_penalty
         p_tox = 1.0 / (1.0 + math.exp(-(effective_qtc - 500.0) / 12.0))
         log.append(
@@ -1429,12 +1475,12 @@ def _analyze(req: PatientRegimen) -> dict:
         if p_tox > 0.05:
             raw_alerts.append({
                 "harm_proposition": "QT prolongation / Torsades",
-                "mechanism": f"eff QTc {effective_qtc:.0f} ms · K+ {k_post.mu:.1f}",
+                "mechanism": f"eff QTc {effective_qtc:.0f} ms · K+ {k_txt}",
                 "p_harm": p_tox,
                 "severity": "severe" if p_tox > 0.2 else "moderate",
                 "net_benefit": p_tox * 25.0,
                 "attention_cost": 1.0,
-                "provenance_refs": ["m3:k", "m1:qt"],
+                "provenance_refs": (["m3:k"] if k_post is not None else []) + ["m1:qt"],
                 "recommended_action": "Review QT-prolonging regimen and electrolytes.",
             })
 
