@@ -138,6 +138,21 @@ class AuthRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=128)
 
 
+class RegisterRequest(AuthRequest):
+    invite_code: Optional[str] = Field(default=None, max_length=128)
+
+
+def _check_invite(code: Optional[str]) -> None:
+    # Sign-up is by invitation: closed unless SIGNUP_INVITE_CODE is set, and then the
+    # caller must send that exact code. Read per request so a variable change applies
+    # on the next deploy without code changes.
+    expected = os.getenv("SIGNUP_INVITE_CODE", "").strip()
+    if not expected:
+        raise HTTPException(403, "Sign-up is by invitation only")
+    if not code or not hmac.compare_digest(code.strip().encode(), expected.encode()):
+        raise HTTPException(403, "Invalid invite code")
+
+
 class LegacyScreenRequest(BaseModel):
     patient_id: str = "anonymous"
     drugs: List[str] = Field(..., min_length=1, max_length=40)
@@ -1160,7 +1175,8 @@ def drug_search(q: str = "", limit: int = 8):
 
 
 @app.post("/api/v1/auth/register")
-def register(req: AuthRequest):
+def register(req: RegisterRequest):
+    _check_invite(req.invite_code)
     try:
         conn = _db_conn()
         try:
